@@ -5,8 +5,10 @@ import {
   chooseVegetationAt,
   computeBiomeMaskFromImageData,
   excludePolygonOnMask,
+  excludePolygonWithHolesOnMask,
   excludeSegmentOnMask,
   getTreelineAltitude,
+  isTreeSpecies,
 } from './vegetationRules';
 
 test('getTreelineAltitude decreases toward the poles', () => {
@@ -48,7 +50,32 @@ test('computeBiomeMaskFromImageData excludes blue and murky brown/gray estuary w
   assert.equal(mask[2 * size + 11], BiomeCell.AridScrub); // Desert mesa
 });
 
-test('excludeSegmentOnMask and excludePolygonOnMask clear roads and water bodies', () => {
+test('computeBiomeMaskFromImageData catches smooth green/teal water like Balaton (60,120,110) and Medve-to (45,62,48) as Excluded', () => {
+  const size = 12;
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  const setPx = (x: number, y: number, r: number, g: number, b: number) => {
+    const k = (y * size + x) * 4;
+    rgba[k] = r;
+    rgba[k + 1] = g;
+    rgba[k + 2] = b;
+    rgba[k + 3] = 255;
+  };
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (x < 4) setPx(x, y, 60, 120, 110); // Smooth turquoise/teal lake water (Lake Balaton)
+      else if (x < 8) setPx(x, y, 45, 62, 48); // Smooth dark green algal lake water (Lake Sovata / Medve-to)
+      else setPx(x, y, 122 + ((x + y) % 2) * 8, 160 + ((x * 3 + y) % 2) * 10, 76); // Sunlit meadow/pasture
+    }
+  }
+
+  const mask = computeBiomeMaskFromImageData(rgba, size);
+  assert.equal(mask[2 * size + 2], BiomeCell.Excluded, 'Smooth teal lake water RGB(60,120,110) must be Excluded');
+  assert.equal(mask[2 * size + 6], BiomeCell.Excluded, 'Smooth dark green water RGB(45,62,48) must be Excluded');
+  assert.equal(mask[2 * size + 10], BiomeCell.Meadow, 'Sunlit green meadow must remain Meadow');
+});
+
+test('excludeSegmentOnMask, excludePolygonOnMask, and excludePolygonWithHolesOnMask clear roads and lakes while preserving islands', () => {
   const size = 32;
   const mask = new Uint8Array(size * size).fill(BiomeCell.Forest);
   excludeSegmentOnMask(mask, 0.1, 0.2, 0.9, 0.2, 0.05, size);
@@ -67,10 +94,41 @@ test('excludeSegmentOnMask and excludePolygonOnMask clear roads and water bodies
   );
   assert.equal(mask[22 * size + 19], BiomeCell.Excluded); // Inside lake/estuary
   assert.equal(mask[12 * size + 16], BiomeCell.Forest); // Outside water
+
+  // Polygon with an island hole in the center
+  const lakeMask = new Uint8Array(size * size).fill(BiomeCell.Forest);
+  excludePolygonWithHolesOnMask(
+    lakeMask,
+    [
+      [0.1, 0.1],
+      [0.9, 0.1],
+      [0.9, 0.9],
+      [0.1, 0.9],
+    ],
+    [
+      [
+        [0.35, 0.35],
+        [0.65, 0.35],
+        [0.65, 0.65],
+        [0.35, 0.65],
+      ],
+    ],
+    size
+  );
+  assert.equal(lakeMask[6 * size + 16], BiomeCell.Excluded); // Lake ring around island
+  assert.equal(lakeMask[16 * size + 16], BiomeCell.Forest);  // Dry forested island inside lake
+  assert.equal(lakeMask[1 * size + 1], BiomeCell.Forest);    // Mainland outside lake
 });
 
-test('chooseVegetationAt respects water guard, slope, treeline, and regional biomes', () => {
+test('chooseVegetationAt respects water guard, shoreline setback, slope, treeline, and regional biomes', () => {
   assert.equal(chooseVegetationAt(10, 10, 100, 100, BiomeCell.Excluded, 500, 1.0, 46, true), null);
+
+  // Hard water safety net & 2m tree bank setback
+  assert.equal(chooseVegetationAt(10, 10, 100, 100, BiomeCell.Forest, 500, 0.95, 46, true, 25, 500, 0), null);
+  for (let i = 0; i < 60; i++) {
+    const bankDecision = chooseVegetationAt(i, i * 3, i * 12, i * 14, BiomeCell.Forest, 550, 0.95, 46.65, true, 25.03, 550, 1.1);
+    assert.ok(!bankDecision || !isTreeSpecies(bankDecision.species), 'No trees allowed within 2m of water edge');
+  }
 
   // Sea-level flat water guard prevents vegetation even if biome mask missed glare
   assert.equal(chooseVegetationAt(10, 10, 100, 100, BiomeCell.Meadow, 0.2, 0.999, -28.22, true, 153.52, 0.2), null);

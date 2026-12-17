@@ -22,6 +22,7 @@ import {
   worldDirToHorizontal,
 } from './atmosphere';
 import {
+  buildCloudBlueNoise2D,
   buildCloudDetailVolume3D,
   buildCloudShapeVolume3D,
   buildCloudWeatherMap2D,
@@ -408,6 +409,17 @@ test('pre-baked 3D/2D cloud noise volumes generate valid, varied RGBA8 data quic
   assert.equal(detail.data.length, 16 * 16 * 16 * 4);
   const weather = buildCloudWeatherMap2D(64);
   assert.equal(weather.data.length, 64 * 64 * 4);
+  const blueNoise = buildCloudBlueNoise2D(32);
+  assert.equal(blueNoise.data.length, 32 * 32 * 4);
+  let bnMin = 255;
+  let bnMax = 0;
+  for (let i = 0; i < blueNoise.data.length; i += 4) {
+    const v = blueNoise.data[i];
+    if (v < bnMin) bnMin = v;
+    if (v > bnMax) bnMax = v;
+  }
+  assert.equal(bnMin, 0);
+  assert.equal(bnMax, 255);
 
   let minR = 255;
   let maxR = 0;

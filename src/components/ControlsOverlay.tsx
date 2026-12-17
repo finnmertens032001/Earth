@@ -25,6 +25,7 @@ import {
   VolumeX,
   Wind,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   CLOUD_QUALITY_PRESETS,
@@ -32,6 +33,7 @@ import {
   formatSolarTime,
   QUALITY_PRESETS,
 } from '../terrain/atmosphere';
+import { computeZoomFactor, DEFAULT_FOV_DEG } from '../terrain/math';
 import type {
   CloudQualityId,
   CloudRegimeId,
@@ -142,6 +144,8 @@ interface ControlsOverlayProps {
   onCloudQualityChange: (quality: CloudQualityId) => void;
   onAudioToggle: () => void;
   onFlyToggle: () => void;
+  onMaskDebugToggle: () => void;
+  onResetFov: () => void;
   onSnapshot: () => void;
   onHelpToggle: (show: boolean) => void;
 }
@@ -207,6 +211,8 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   onCloudQualityChange,
   onAudioToggle,
   onFlyToggle,
+  onMaskDebugToggle,
+  onResetFov,
   onSnapshot,
   onHelpToggle,
 }) => {
@@ -265,6 +271,22 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
               <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="text-slate-400">{hud.vegCount.toLocaleString()} flora</span>
               <span aria-hidden="true" className="text-slate-600">·</span>
+              <button
+                type="button"
+                onClick={onResetFov}
+                title="Shift + Left-Click + Drag up/down to zoom FOV. Click to reset to 68°."
+                className={`inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors ${
+                  Math.abs(hud.fovDeg - DEFAULT_FOV_DEG) > 0.5
+                    ? 'bg-sky-500/20 text-sky-300 hover:bg-sky-500/30'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <ZoomIn className="h-3 w-3" />
+                <span>
+                  {computeZoomFactor(hud.fovDeg, DEFAULT_FOV_DEG).toFixed(1)}x ({Math.round(hud.fovDeg)}°)
+                </span>
+              </button>
+              <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="text-slate-400">{hud.status}</span>
             </div>
           </div>
@@ -296,6 +318,21 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
           >
             {hud.mode === 'FLY' ? <Feather className="h-3.5 w-3.5 text-sky-400" /> : <Footprints className="h-3.5 w-3.5 text-emerald-400" />}
             <span>{hud.mode === 'FLY' ? 'Fly Mode' : 'Walk Mode'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onMaskDebugToggle}
+            aria-pressed={hud.maskDebug}
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              hud.maskDebug
+                ? 'border-amber-400/70 bg-amber-950/90 text-amber-200'
+                : 'border-white/12 bg-slate-950/88 text-slate-200 hover:bg-slate-900'
+            }`}
+            title="Toggle Vegetation Mask Debug Overlay (F3)"
+          >
+            <Eye className={`h-3.5 w-3.5 ${hud.maskDebug ? 'text-amber-300' : 'text-slate-400'}`} />
+            <span>Mask (F3)</span>
           </button>
 
           <button
@@ -440,31 +477,59 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
 
               {/* Tab Content */}
               {activeTab === 'vegetation' && (
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                  <div className="sm:col-span-2">
-                    <div className="mb-1.5 flex items-center justify-between text-xs">
-                      <label htmlFor="veg-density" className="font-medium text-slate-200">
-                        Forest & Understory Density
-                      </label>
-                      <span className="font-mono tabular-nums text-emerald-400">{vegDensity.toFixed(1)}x</span>
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div className="sm:col-span-2">
+                      <div className="mb-1.5 flex items-center justify-between text-xs">
+                        <label htmlFor="veg-density" className="font-medium text-slate-200">
+                          Forest & Understory Density
+                        </label>
+                        <span className="font-mono tabular-nums text-emerald-400">{vegDensity.toFixed(1)}x</span>
+                      </div>
+                      <input
+                        id="veg-density"
+                        type="range"
+                        min="0.4"
+                        max="2.2"
+                        step="0.2"
+                        value={vegDensity}
+                        onChange={(e) => onVegDensityChange(+e.target.value)}
+                        className="h-1.5 w-full cursor-pointer accent-emerald-500"
+                      />
                     </div>
-                    <input
-                      id="veg-density"
-                      type="range"
-                      min="0.4"
-                      max="2.2"
-                      step="0.2"
-                      value={vegDensity}
-                      onChange={(e) => onVegDensityChange(+e.target.value)}
-                      className="h-1.5 w-full cursor-pointer accent-emerald-500"
-                    />
-                  </div>
-                  <div className="flex flex-col justify-center rounded-xl border border-white/8 bg-white/4 px-3 py-2 text-[11px] text-slate-300">
-                    <div className="font-medium text-slate-100">Active Flora Layer</div>
-                    <div className="font-mono tabular-nums text-emerald-400">
-                      {hud.vegCount.toLocaleString()} trees, shrubs & grass
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/4 px-3 py-2 text-[11px] text-slate-300">
+                      <div>
+                        <div className="font-medium text-slate-100">Active Flora</div>
+                        <div className="font-mono tabular-nums text-emerald-400">
+                          {hud.vegCount.toLocaleString()} instances
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onMaskDebugToggle}
+                        aria-pressed={hud.maskDebug}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                          hud.maskDebug
+                            ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                            : 'border-white/12 bg-slate-900 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {hud.maskDebug ? 'Mask: ON' : 'Mask Debug'}
+                      </button>
                     </div>
                   </div>
+                  {hud.maskDebug && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-amber-500/25 bg-slate-900/80 px-3 py-1.5 text-[11px] text-slate-300">
+                      <span className="font-medium text-amber-200">Mask Legend:</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#e02424]" />Excluded</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#1a70f5]" />Water</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#0f6624]" />Forest</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#75db52]" />Meadow</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#85942e]" />Shrub</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#8f949e]" />Rock</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#d6ad66]" />Arid</span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1108,8 +1173,11 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="mb-4 text-xs leading-relaxed text-slate-300">
+            <p className="mb-3 text-xs leading-relaxed text-slate-300">
               Walk or fly anywhere on Earth at 1:1 scale with real elevation data, satellite textures, multi-species procedural forests, and OpenStreetMap 3D roads and buildings.
+            </p>
+            <p className="mb-4 text-[11px] text-slate-400">
+              Water polygons &amp; waterways: OpenFreeMap © OpenMapTiles · Data from OpenStreetMap
             </p>
             <div className="mb-5 space-y-2 rounded-xl border border-white/8 bg-slate-900/70 p-3.5 text-xs">
               <div className="flex justify-between border-b border-white/6 pb-1.5">
@@ -1124,9 +1192,17 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                 <span className="text-slate-400">Jump</span>
                 <span className="font-mono text-emerald-400">Space</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between border-b border-white/6 pb-1.5">
                 <span className="text-slate-400">Toggle Fly Mode</span>
                 <span className="font-mono text-emerald-400">F</span>
+              </div>
+              <div className="flex justify-between border-b border-white/6 pb-1.5">
+                <span className="text-slate-400">Zoom (FOV)</span>
+                <span className="font-mono text-emerald-400">Shift + Left-Drag ↑ / ↓</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Toggle Mask Debug Overlay</span>
+                <span className="font-mono text-emerald-400">F3</span>
               </div>
             </div>
             <button

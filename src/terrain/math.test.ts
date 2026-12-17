@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyReliefBoost,
+  bicubicH,
   buildWatertightTerrainIndices,
+  computeZoomFactor,
+  DEFAULT_FOV_DEG,
   fbm2,
   hash2,
+  horizontalViewConeMetrics,
+  isPointInHorizontalViewCone,
   latLonToTileFloat,
   parseCoords,
   sanitizeElevationGrid,
@@ -135,3 +140,42 @@ test('buildWatertightTerrainIndices produces full area, upward winding, and zero
     }
   }
 });
+
+test('bicubicH curves smoothly across step edges without ringing past overshoot clamp', () => {
+  const H = new Float32Array(TILE_RES * TILE_RES);
+  for (let y = 0; y < TILE_RES; y++) {
+    for (let x = 0; x < TILE_RES; x++) {
+      H[y * TILE_RES + x] = x < 8 ? 0 : (x - 7) * 4;
+    }
+  }
+  assert.equal(bicubicH(H, 7, 10), 0);
+  assert.equal(bicubicH(H, 8, 10), 4);
+  const mid = bicubicH(H, 7.5, 10);
+  assert.ok(mid > 1.2 && mid < 2.8, `Expected smooth midpoint between 0 and 4, got ${mid}`);
+  const flatZero = bicubicH(H, 3.5, 10);
+  assert.ok(Math.abs(flatZero) < 1e-5);
+});
+
+test('computeZoomFactor scales angular magnification monotonically across FOV range', () => {
+  assert.ok(Math.abs(computeZoomFactor(DEFAULT_FOV_DEG) - 1.0) < 1e-6);
+  const wide = computeZoomFactor(105);
+  const teleMid = computeZoomFactor(24);
+  const teleMax = computeZoomFactor(6);
+  assert.ok(wide < 1.0 && wide > 0.4);
+  assert.ok(teleMid > 2.8 && teleMid < 3.5);
+  assert.ok(teleMax > 10.0);
+});
+
+test('isPointInHorizontalViewCone narrows with telephoto FOV and keeps center targets aligned', () => {
+  // yaw = 0 faces -Z: target straight ahead at (0, -2000)
+  assert.equal(isPointInHorizontalViewCone(0, 0, 0, 12, 16 / 9, 0, -2000, 160), true);
+  // target far off to the side at (1800, -500) is outside a narrow 12° cone
+  assert.equal(isPointInHorizontalViewCone(0, 0, 0, 12, 16 / 9, 1800, -500, 160), false);
+  // target behind camera at (0, +2000) is outside cone
+  assert.equal(isPointInHorizontalViewCone(0, 0, 0, 68, 16 / 9, 0, 2000, 160), false);
+  // target overlapping camera radius pad is always inside cone
+  const close = horizontalViewConeMetrics(0, 0, 0, 12, 16 / 9, 0, 100, 160);
+  assert.equal(close.inCone, true);
+  assert.equal(close.alignPenalty, 0);
+});
+

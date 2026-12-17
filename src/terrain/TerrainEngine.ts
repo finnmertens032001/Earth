@@ -1,10 +1,17 @@
 import * as THREE from 'three';
 import {
   applyReliefBoost,
+  bicubicH,
   buildWatertightTerrainIndices,
   clamp,
+  computeZoomFactor,
+  DEFAULT_FOV_DEG,
   hash2,
+  horizontalViewConeMetrics,
+  isPointInHorizontalViewCone,
   latLonToTileFloat,
+  MAX_FOV_DEG,
+  MIN_FOV_DEG,
   parseCoords,
   sanitizeElevationGrid,
   TILE_RES,
@@ -21,11 +28,48 @@ import {
   BiomeCell,
   chooseVegetationAt,
   computeBiomeMaskFromImageData,
-  excludePolygonOnMask,
+  excludePolygonWithHolesOnMask,
   excludeSegmentOnMask,
   MASK_SIZE,
   VegetationSpecies,
 } from './vegetationRules';
+import {
+  buildWaterBandMask,
+  fetchAndRasterizeChunkVectorWater,
+  isFlatPlateauAdjacentToWater,
+  WaterBandCell,
+} from './waterMask';
+import {
+  appendRiverRibbonToBuffers,
+  BBox2D,
+  bboxOverlaps,
+  buildLakeGeometry,
+  buildWaterBufferGeometry,
+  buildWaterPolygonsFromOsmElement,
+  buildWaterwaySamples,
+  carveWaterIntoElevationGrid,
+  computeFlatLakeElevation,
+  createOceanClipmapGeometry,
+  createOceanShaderMaterial,
+  createRiverLakeWaterMaterial,
+  createWaterNormalTexture,
+  DemWaterType,
+  detectDemWaterGrid,
+  distanceToPolygonBoundary,
+  distanceToPolyline,
+  getWaterwayExclusionHalfWidth,
+  OceanDataChunkInput,
+  OceanUniforms,
+  OsmElementLike,
+  pointInPolygonWithHoles,
+  resolveWaterwayWidth,
+  updateOceanDataTexture,
+  WATER_WIDTH_CONFIG,
+  WaterMaterialUniforms,
+  WaterMeshBuffers,
+  WaterPolygon,
+  WaterwayFeature,
+} from './water';
 import {
   buildBirchGeometry,
   buildBoulderGeometry,
@@ -68,6 +112,7 @@ import {
   type WeatherType,
 } from './atmosphere';
 import {
+  buildCloudBlueNoise2D,
   buildCloudDetailVolume3D,
   buildCloudShapeVolume3D,
   buildCloudWeatherMap2D,
@@ -106,6 +151,8 @@ export interface HudSnapshot {
   status: string;
   ready: boolean;
   pointerLocked: boolean;
+  maskDebug: boolean;
+  fovDeg: number;
 }
 
 export interface EngineInitialConfig {
@@ -152,11 +199,24 @@ interface ChunkData {
   water?: THREE.Mesh | null;
   bld?: THREE.Mesh | null;
   mask?: Uint8Array | null;
+  maskTex?: THREE.DataTexture | null;
+  waterBandMask?: Uint8Array | null;
+  oceanMask?: Uint8Array | null;
+  oceanPixelCount?: number;
+  waterReady?: boolean;
+  demWater?: Uint8Array | null;
+  demCoastalCount?: number;
+  demLakeCount?: number;
+  waterPolys?: WaterPolygon[];
+  waterways?: WaterwayFeature[];
+  lakeKeys?: string[];
   osm?: number;
   fails?: number;
   pending?: boolean;
   dead?: boolean;
 }
+
+const OCEAN_TEX_SIZE = 768;
 
 const ROAD_WIDTHS: Record<string, number> = {
   motorway: 12,
@@ -169,12 +229,6 @@ const ROAD_WIDTHS: Record<string, number> = {
   living_street: 4,
   service: 3,
   track: 3,
-};
-
-const WATER_WIDTHS: Record<string, number> = {
-  river: 14,
-  canal: 8,
-  stream: 3,
 };
 
 function detectSoftwareWebGL(): boolean {
@@ -328,6 +382,7 @@ export class TerrainEngine {
   private cloudShapeTex: THREE.Data3DTexture;
   private cloudDetailTex: THREE.Data3DTexture;
   private cloudWeatherTex: THREE.DataTexture;
+  private cloudBlueNoiseTex: THREE.DataTexture;
   private sceneRT: THREE.WebGLRenderTarget;
   private cloudRT: THREE.WebGLRenderTarget;
   private cloudShadowRT: THREE.WebGLRenderTarget;
@@ -346,6 +401,7 @@ export class TerrainEngine {
     uShapeTex: { value: THREE.Data3DTexture };
     uDetailTex: { value: THREE.Data3DTexture };
     uWeatherTex: { value: THREE.DataTexture };
+    uBlueNoiseTex: { value: THREE.DataTexture };
     uCamRight: { value: THREE.Vector3 };
     uCamUp: { value: THREE.Vector3 };
     uCamForward: { value: THREE.Vector3 };
@@ -403,6 +459,7 @@ export class TerrainEngine {
     tSceneColor: { value: THREE.Texture };
     tSceneDepth: { value: THREE.DepthTexture };
     tCloudTex: { value: THREE.Texture };
+    uBlueNoiseTex: { value: THREE.DataTexture };
     uFullRes: { value: THREE.Vector2 };
     uCloudRes: { value: THREE.Vector2 };
     uCamNear: { value: number };
@@ -424,16 +481,27 @@ export class TerrainEngine {
   private keys: Record<string, boolean> = {};
   private pointerLocked = false;
   private isDraggingLook = false;
+  private isDraggingFov = false;
   private dragMoved = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private cameraFov = DEFAULT_FOV_DEG;
+  private lastFovScanZoom = 1;
+  private lastZoomScanYaw = 0;
+  private lastZoomScanPitch = 0;
+  private lastFovHudEmit = 0;
 
   // Procedural terrain micro-detail noise texture & shared shader uniforms
   private noiseTex: THREE.CanvasTexture;
   private noiseUniform: { value: THREE.CanvasTexture };
+  private dummyMaskTex: THREE.DataTexture;
+  private maskDebug = false;
   private terrainUniforms: {
     noiseTex: { value: THREE.CanvasTexture };
     uShaderQuality: { value: number };
+    uMaskDebug: { value: number };
+    uOceanActive: { value: number };
+    uZoomScale: { value: number };
     uSunDir: { value: THREE.Vector3 };
     uSunGlow: { value: THREE.Color };
     uSunDirectVis: { value: number };
@@ -463,6 +531,12 @@ export class TerrainEngine {
   private vegGeos: Record<VegetationSpecies, THREE.BufferGeometry>;
   private vegMats: Record<VegetationSpecies, THREE.MeshLambertMaterial | THREE.MeshLambertMaterial[]>;
   private vegTextures: THREE.CanvasTexture[] = [];
+  private foliageFadeEntries: Array<{
+    baseStart: number;
+    baseEnd: number;
+    uStart: { value: number };
+    uEnd: { value: number };
+  }> = [];
   private foliageUniforms: FoliageUniforms = {
     uTime: { value: 0 },
     uWind: { value: 0.7 },
@@ -480,6 +554,22 @@ export class TerrainEngine {
   private totalVegCount = 0;
   private lastVegScanPos: [number, number] = [1e9, 1e9];
   private vegScanPending = true;
+
+  // Water bodies, ocean clipmap & global OSM water registry
+  private waterNormalTex: THREE.DataTexture;
+  private waterUniforms: WaterMaterialUniforms;
+  private sharedWaterMat: THREE.MeshLambertMaterial;
+  private waterBodiesGroup: THREE.Group;
+  private lakeMeshes = new Map<string, { mesh: THREE.Mesh; poly: WaterPolygon; waterY: number }>();
+  private osmWaterPolygons = new Map<string, WaterPolygon>();
+  private osmWaterways = new Map<string, WaterwayFeature>();
+  private hasOsmCoastline = false;
+  private oceanDataTex: THREE.DataTexture;
+  private oceanUniforms: OceanUniforms;
+  private oceanMat: THREE.ShaderMaterial;
+  private oceanMesh: THREE.Mesh;
+  private oceanMaskDirty = false;
+  private lastOceanCenter: [number, number] = [1e9, 1e9];
 
   // Weather particles
   private particleSystem: THREE.Points | null = null;
@@ -568,7 +658,7 @@ export class TerrainEngine {
     this.fog = new THREE.FogExp2(0x9bb8d0, 0.00018);
     this.scene.fog = this.fog;
 
-    this.camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.6, 40000);
+    this.camera = new THREE.PerspectiveCamera(this.cameraFov, window.innerWidth / window.innerHeight, 0.6, 40000);
     this.camera.rotation.order = 'YXZ';
 
     // Celestial sphere root centered on player every frame
@@ -711,6 +801,15 @@ export class TerrainEngine {
     this.cloudWeatherTex.generateMipmaps = false;
     this.cloudWeatherTex.needsUpdate = true;
 
+    const blueNoise = buildCloudBlueNoise2D(64);
+    this.cloudBlueNoiseTex = new THREE.DataTexture(blueNoise.data, blueNoise.size, blueNoise.size, THREE.RGBAFormat);
+    this.cloudBlueNoiseTex.wrapS = THREE.RepeatWrapping;
+    this.cloudBlueNoiseTex.wrapT = THREE.RepeatWrapping;
+    this.cloudBlueNoiseTex.minFilter = THREE.NearestFilter;
+    this.cloudBlueNoiseTex.magFilter = THREE.NearestFilter;
+    this.cloudBlueNoiseTex.generateMipmaps = false;
+    this.cloudBlueNoiseTex.needsUpdate = true;
+
     this.sceneRT = new THREE.WebGLRenderTarget(1, 1, {
       type: THREE.HalfFloatType,
       minFilter: THREE.LinearFilter,
@@ -743,11 +842,12 @@ export class TerrainEngine {
       uShapeTex: { value: this.cloudShapeTex },
       uDetailTex: { value: this.cloudDetailTex },
       uWeatherTex: { value: this.cloudWeatherTex },
+      uBlueNoiseTex: { value: this.cloudBlueNoiseTex },
       uCamRight: { value: new THREE.Vector3(1, 0, 0) },
       uCamUp: { value: new THREE.Vector3(0, 1, 0) },
       uCamForward: { value: new THREE.Vector3(0, 0, -1) },
       uCamPos: { value: new THREE.Vector3() },
-      uTanHalfFov: { value: Math.tan((68 * Math.PI) / 360) },
+      uTanHalfFov: { value: Math.tan((this.cameraFov * Math.PI) / 360) },
       uAspect: { value: window.innerWidth / Math.max(1, window.innerHeight) },
       uCamNear: { value: 0.6 },
       uCamFar: { value: 40000 },
@@ -802,6 +902,7 @@ export class TerrainEngine {
       tSceneColor: { value: this.sceneRT.texture },
       tSceneDepth: { value: this.sceneRT.depthTexture },
       tCloudTex: { value: this.cloudRT.texture },
+      uBlueNoiseTex: { value: this.cloudBlueNoiseTex },
       uFullRes: { value: new THREE.Vector2(1, 1) },
       uCloudRes: { value: new THREE.Vector2(1, 1) },
       uCamNear: { value: 0.6 },
@@ -846,10 +947,15 @@ export class TerrainEngine {
     this.noiseTex = new THREE.CanvasTexture(noiseCanvas);
     this.noiseTex.wrapS = this.noiseTex.wrapT = THREE.RepeatWrapping;
     this.noiseUniform = { value: this.noiseTex };
+    this.dummyMaskTex = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat, THREE.UnsignedByteType);
+    this.dummyMaskTex.needsUpdate = true;
     this.foliageUniforms.uCloudShadowMap.value = this.cloudShadowRT.texture;
     this.terrainUniforms = {
       noiseTex: this.noiseUniform,
       uShaderQuality: { value: preset.shaderQuality },
+      uMaskDebug: { value: 0 },
+      uOceanActive: { value: 0 },
+      uZoomScale: { value: 1.0 },
       uSunDir: this.foliageUniforms.uSunDir,
       uSunGlow: this.foliageUniforms.uSunGlow,
       uSunDirectVis: { value: 1.0 },
@@ -864,6 +970,77 @@ export class TerrainEngine {
       uCloudBaseY: this.foliageUniforms.uCloudBaseY,
       uCloudTopY: this.foliageUniforms.uCloudTopY,
     };
+
+    // Shared realistic water shading, lake group & ocean clipmap
+    this.waterNormalTex = createWaterNormalTexture(256);
+    this.waterUniforms = {
+      uTime: this.foliageUniforms.uTime,
+      uWindSpeed: { value: this.cloudWindSpeedMps },
+      uWindDir: { value: new THREE.Vector2(1, 0) },
+      uRainFactor: { value: this.weather === 'rain' ? 1.0 : 0.0 },
+      uSkyZenith: this.skyUniforms.uSkyZenith,
+      uSkyHorizon: this.skyUniforms.uSkyHorizon,
+      uStarVis: this.starUniforms.uStarVis,
+      uWaterNormalTex: { value: this.waterNormalTex },
+    };
+    this.sharedWaterMat = createRiverLakeWaterMaterial(this.terrainUniforms, this.waterUniforms);
+
+    this.waterBodiesGroup = new THREE.Group();
+    this.world.add(this.waterBodiesGroup);
+
+    const oceanDataBuf = new Float32Array(OCEAN_TEX_SIZE * OCEAN_TEX_SIZE * 4);
+    this.oceanDataTex = new THREE.DataTexture(
+      oceanDataBuf,
+      OCEAN_TEX_SIZE,
+      OCEAN_TEX_SIZE,
+      THREE.RGBAFormat,
+      THREE.FloatType
+    );
+    this.oceanDataTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.oceanDataTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.oceanDataTex.minFilter = THREE.NearestFilter;
+    this.oceanDataTex.magFilter = THREE.NearestFilter;
+    this.oceanDataTex.generateMipmaps = false;
+    this.oceanDataTex.flipY = false;
+    this.oceanDataTex.needsUpdate = true;
+
+    this.oceanUniforms = {
+      uTime: this.foliageUniforms.uTime,
+      uWindSpeed: this.waterUniforms.uWindSpeed,
+      uWindDir: this.waterUniforms.uWindDir,
+      uRainFactor: this.waterUniforms.uRainFactor,
+      uShaderQuality: this.terrainUniforms.uShaderQuality,
+      uSunDir: this.terrainUniforms.uSunDir,
+      uSunGlow: this.terrainUniforms.uSunGlow,
+      uSunDirectVis: this.terrainUniforms.uSunDirectVis,
+      uMoonDir: this.terrainUniforms.uMoonDir,
+      uMoonLightColor: this.terrainUniforms.uMoonLightColor,
+      uMoonLightFactor: this.terrainUniforms.uMoonLightFactor,
+      uSkyZenith: this.skyUniforms.uSkyZenith,
+      uSkyHorizon: this.skyUniforms.uSkyHorizon,
+      uFogColor: { value: this.fog.color },
+      uFogDensity: { value: this.fog.density },
+      uStarVis: this.starUniforms.uStarVis,
+      uWaterNormalTex: { value: this.waterNormalTex },
+      uOceanDataTex: { value: this.oceanDataTex },
+      uOceanBounds: { value: new THREE.Vector4(0, 0, 1000, 1000) },
+      uOceanHasMask: { value: 0 },
+      uOceanTexSize: { value: OCEAN_TEX_SIZE },
+      uCloudShadowMap: this.terrainUniforms.uCloudShadowMap,
+      uShadowCenterXZ: this.terrainUniforms.uShadowCenterXZ,
+      uShadowSpanM: this.terrainUniforms.uShadowSpanM,
+      uCloudCover: this.terrainUniforms.uCloudCover,
+      uCloudShadowStrength: this.terrainUniforms.uCloudShadowStrength,
+      uCloudBaseY: this.terrainUniforms.uCloudBaseY,
+      uCloudTopY: this.terrainUniforms.uCloudTopY,
+      uZoomScale: this.terrainUniforms.uZoomScale,
+    };
+    this.oceanMat = createOceanShaderMaterial(this.oceanUniforms);
+    this.oceanMesh = new THREE.Mesh(createOceanClipmapGeometry(), this.oceanMat);
+    this.oceanMesh.frustumCulled = false;
+    this.oceanMesh.renderOrder = 1;
+    this.oceanMesh.visible = false;
+    this.world.add(this.oceanMesh);
 
     // Build procedural botanical textures & multi-part vegetation prototypes once
     const barkTex = createBarkTexture();
@@ -886,125 +1063,169 @@ export class TerrainEngine {
       rock: buildBoulderGeometry(),
     };
 
-    const barkMatTree = createFoliageMaterial({
-      map: barkTex,
-      windAmplitude: 0.06,
-      fadeStart: 700,
-      fadeEnd: 840,
-      uniforms: this.foliageUniforms,
-    });
-    const barkMatShrub = createFoliageMaterial({
-      map: barkTex,
-      windAmplitude: 0.05,
-      fadeStart: 270,
-      fadeEnd: 340,
-      uniforms: this.foliageUniforms,
-    });
+    const barkMatTree = this.trackFoliageFade(
+      createFoliageMaterial({
+        map: barkTex,
+        windAmplitude: 0.06,
+        fadeStart: 700,
+        fadeEnd: 840,
+        uniforms: this.foliageUniforms,
+      }),
+      700,
+      840
+    );
+    const barkMatShrub = this.trackFoliageFade(
+      createFoliageMaterial({
+        map: barkTex,
+        windAmplitude: 0.05,
+        fadeStart: 270,
+        fadeEnd: 340,
+        uniforms: this.foliageUniforms,
+      }),
+      270,
+      340
+    );
 
     this.vegMats = {
       conifer: [
         barkMatTree,
-        createFoliageMaterial({
-          map: pineTex,
-          alphaTest: 0.4,
-          doubleSided: true,
-          windAmplitude: 0.18,
-          fadeStart: 700,
-          fadeEnd: 840,
-          translucency: 0.22,
-          uniforms: this.foliageUniforms,
-        }),
+        this.trackFoliageFade(
+          createFoliageMaterial({
+            map: pineTex,
+            alphaTest: 0.4,
+            doubleSided: true,
+            windAmplitude: 0.18,
+            fadeStart: 700,
+            fadeEnd: 840,
+            translucency: 0.22,
+            uniforms: this.foliageUniforms,
+          }),
+          700,
+          840
+        ),
       ],
       broadleaf: [
         barkMatTree,
-        createFoliageMaterial({
-          map: leafTex,
-          alphaTest: 0.42,
-          doubleSided: true,
-          windAmplitude: 0.24,
-          fadeStart: 700,
-          fadeEnd: 840,
-          translucency: 0.34,
-          uniforms: this.foliageUniforms,
-        }),
+        this.trackFoliageFade(
+          createFoliageMaterial({
+            map: leafTex,
+            alphaTest: 0.42,
+            doubleSided: true,
+            windAmplitude: 0.24,
+            fadeStart: 700,
+            fadeEnd: 840,
+            translucency: 0.34,
+            uniforms: this.foliageUniforms,
+          }),
+          700,
+          840
+        ),
       ],
       birch: [
         barkMatTree,
-        createFoliageMaterial({
-          map: leafTex,
-          alphaTest: 0.42,
-          doubleSided: true,
-          windAmplitude: 0.3,
-          fadeStart: 700,
-          fadeEnd: 840,
-          translucency: 0.36,
-          uniforms: this.foliageUniforms,
-        }),
+        this.trackFoliageFade(
+          createFoliageMaterial({
+            map: leafTex,
+            alphaTest: 0.42,
+            doubleSided: true,
+            windAmplitude: 0.3,
+            fadeStart: 700,
+            fadeEnd: 840,
+            translucency: 0.36,
+            uniforms: this.foliageUniforms,
+          }),
+          700,
+          840
+        ),
       ],
       cypress: [
         barkMatTree,
+        this.trackFoliageFade(
+          createFoliageMaterial({
+            map: pineTex,
+            alphaTest: 0.4,
+            doubleSided: true,
+            windAmplitude: 0.14,
+            fadeStart: 700,
+            fadeEnd: 840,
+            translucency: 0.2,
+            uniforms: this.foliageUniforms,
+          }),
+          700,
+          840
+        ),
+      ],
+      cactus: this.trackFoliageFade(
         createFoliageMaterial({
-          map: pineTex,
-          alphaTest: 0.4,
-          doubleSided: true,
-          windAmplitude: 0.14,
-          fadeStart: 700,
-          fadeEnd: 840,
-          translucency: 0.2,
+          map: cactusTex,
+          windAmplitude: 0.04,
+          fadeStart: 420,
+          fadeEnd: 520,
+          translucency: 0.08,
           uniforms: this.foliageUniforms,
         }),
-      ],
-      cactus: createFoliageMaterial({
-        map: cactusTex,
-        windAmplitude: 0.04,
-        fadeStart: 420,
-        fadeEnd: 520,
-        translucency: 0.08,
-        uniforms: this.foliageUniforms,
-      }),
+        420,
+        520
+      ),
       palm: [
         barkMatTree,
-        createFoliageMaterial({
-          map: palmTex,
-          alphaTest: 0.38,
-          doubleSided: true,
-          windAmplitude: 0.36,
-          fadeStart: 700,
-          fadeEnd: 840,
-          translucency: 0.38,
-          uniforms: this.foliageUniforms,
-        }),
+        this.trackFoliageFade(
+          createFoliageMaterial({
+            map: palmTex,
+            alphaTest: 0.38,
+            doubleSided: true,
+            windAmplitude: 0.36,
+            fadeStart: 700,
+            fadeEnd: 840,
+            translucency: 0.38,
+            uniforms: this.foliageUniforms,
+          }),
+          700,
+          840
+        ),
       ],
       shrub: [
         barkMatShrub,
+        this.trackFoliageFade(
+          createFoliageMaterial({
+            map: leafTex,
+            alphaTest: 0.42,
+            doubleSided: true,
+            windAmplitude: 0.24,
+            fadeStart: 270,
+            fadeEnd: 340,
+            translucency: 0.3,
+            uniforms: this.foliageUniforms,
+          }),
+          270,
+          340
+        ),
+      ],
+      grass: this.trackFoliageFade(
         createFoliageMaterial({
-          map: leafTex,
-          alphaTest: 0.42,
+          map: grassTex,
+          alphaTest: 0.38,
           doubleSided: true,
-          windAmplitude: 0.24,
-          fadeStart: 270,
-          fadeEnd: 340,
-          translucency: 0.3,
+          windAmplitude: 0.45,
+          fadeStart: 70,
+          fadeEnd: 95,
+          translucency: 0.4,
           uniforms: this.foliageUniforms,
         }),
-      ],
-      grass: createFoliageMaterial({
-        map: grassTex,
-        alphaTest: 0.38,
-        doubleSided: true,
-        windAmplitude: 0.45,
-        fadeStart: 70,
-        fadeEnd: 95,
-        translucency: 0.4,
-        uniforms: this.foliageUniforms,
-      }),
-      rock: createFoliageMaterial({
-        windAmplitude: 0.0,
-        fadeStart: 320,
-        fadeEnd: 400,
-        translucency: 0.0,
-        uniforms: this.foliageUniforms,
-      }),
+        70,
+        95
+      ),
+      rock: this.trackFoliageFade(
+        createFoliageMaterial({
+          windAmplitude: 0.0,
+          fadeStart: 320,
+          fadeEnd: 400,
+          translucency: 0.0,
+          uniforms: this.foliageUniforms,
+        }),
+        320,
+        400
+      ),
     };
 
     this.applyAtmosphere();
@@ -1027,6 +1248,7 @@ export class TerrainEngine {
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('mousemove', this.handleMouseMove);
     window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('blur', this.handleWindowBlur);
     document.addEventListener('pointerlockchange', this.handlePointerLockChange);
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.addEventListener('click', this.handleCanvasClick);
@@ -1040,11 +1262,78 @@ export class TerrainEngine {
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('mousemove', this.handleMouseMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
     document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
     this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.removeEventListener('click', this.handleCanvasClick);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
+  }
+
+  private trackFoliageFade(
+    mat: THREE.MeshLambertMaterial,
+    baseStart: number,
+    baseEnd: number
+  ): THREE.MeshLambertMaterial {
+    const uStart = { value: baseStart };
+    const uEnd = { value: baseEnd };
+    this.foliageFadeEntries.push({ baseStart, baseEnd, uStart, uEnd });
+    const origOnBeforeCompile = mat.onBeforeCompile.bind(mat);
+    mat.onBeforeCompile = (shader, renderer) => {
+      origOnBeforeCompile(shader, renderer);
+      shader.uniforms.uFadeStart = uStart;
+      shader.uniforms.uFadeEnd = uEnd;
+    };
+    return mat;
+  }
+
+  private getZoomFactor(): number {
+    return computeZoomFactor(this.cameraFov, DEFAULT_FOV_DEG);
+  }
+
+  public setCameraFov(fovDeg: number): void {
+    const next = clamp(fovDeg, MIN_FOV_DEG, MAX_FOV_DEG);
+    if (Math.abs(next - this.cameraFov) < 1e-4) return;
+    this.cameraFov = next;
+    this.camera.fov = next;
+    this.camera.updateProjectionMatrix();
+    this.cloudUniforms.uTanHalfFov.value = Math.tan((next * Math.PI) / 360);
+
+    const zoom = this.getZoomFactor();
+    const detailZoom = clamp(zoom, 1, 8);
+    this.terrainUniforms.uZoomScale.value = detailZoom;
+    this.oceanUniforms.uZoomScale.value = detailZoom;
+
+    const vegZoom = clamp(zoom, 1, 4.5);
+    for (const entry of this.foliageFadeEntries) {
+      entry.uStart.value = entry.baseStart * vegZoom;
+      entry.uEnd.value = entry.baseEnd * vegZoom;
+    }
+
+    const now = performance.now();
+    if (now - this.lastFovHudEmit > 50) {
+      this.lastFovHudEmit = now;
+      this.emitHud(false);
+    }
+
+    if (this.ready) {
+      const crossedThreshold =
+        (zoom > 1.15 && Math.abs(zoom - this.lastFovScanZoom) / this.lastFovScanZoom > 0.1) ||
+        (zoom <= 1.15 && this.lastFovScanZoom > 1.15);
+      if (crossedThreshold) {
+        this.lastFovScanZoom = zoom;
+        this.lastZoomScanYaw = this.player.yaw;
+        this.lastZoomScanPitch = this.player.pitch;
+        this.vegScanPending = true;
+        this.updateChunks();
+        this.updateVegetationPatches();
+      }
+    }
+  }
+
+  public resetFov(): void {
+    this.setCameraFov(DEFAULT_FOV_DEG);
+    this.emitHud(true);
   }
 
   private handleContextLost = (e: Event): void => {
@@ -1088,6 +1377,9 @@ export class TerrainEngine {
     if (e.code === 'KeyF') {
       this.player.fly = !this.player.fly;
       this.emitHud(true);
+    } else if (e.code === 'F3') {
+      e.preventDefault();
+      this.toggleMaskDebug();
     }
   };
 
@@ -1095,8 +1387,23 @@ export class TerrainEngine {
     this.keys[e.code] = false;
   };
 
+  private handleWindowBlur = (): void => {
+    this.isDraggingLook = false;
+    this.isDraggingFov = false;
+    this.keys = {};
+  };
+
   private handlePointerDown = (e: PointerEvent): void => {
-    if (document.pointerLockElement === this.renderer.domElement || e.button !== 0) return;
+    if (e.button !== 0) return;
+    if (e.shiftKey) {
+      this.isDraggingFov = true;
+      this.isDraggingLook = false;
+      this.dragMoved = false;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      return;
+    }
+    if (document.pointerLockElement === this.renderer.domElement) return;
     this.isDraggingLook = true;
     this.dragMoved = false;
     this.lastPointerX = e.clientX;
@@ -1104,13 +1411,44 @@ export class TerrainEngine {
   };
 
   private handlePointerUp = (): void => {
+    const wasFov = this.isDraggingFov;
     this.isDraggingLook = false;
+    this.isDraggingFov = false;
+    if (wasFov) {
+      if (this.ready && this.getZoomFactor() > 1.15) {
+        this.vegScanPending = true;
+        this.updateChunks();
+        this.updateVegetationPatches();
+      }
+      this.emitHud(true);
+    }
   };
 
   private handleMouseMove = (e: MouseEvent): void => {
-    if (document.pointerLockElement === this.renderer.domElement) {
-      this.player.yaw -= e.movementX * 0.0022;
-      this.player.pitch = clamp(this.player.pitch - e.movementY * 0.0022, -1.5, 1.5);
+    const locked = document.pointerLockElement === this.renderer.domElement;
+    if (this.isDraggingFov) {
+      if ((e.buttons & 1) === 0 || !e.shiftKey) {
+        this.isDraggingFov = false;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        this.emitHud(true);
+        return;
+      }
+      const dy = locked ? e.movementY : e.clientY - this.lastPointerY;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      if (Math.abs(dy) > 0.5) this.dragMoved = true;
+      if (dy !== 0) {
+        const nextFov = this.cameraFov * Math.exp(dy * 0.0055);
+        this.setCameraFov(nextFov);
+      }
+      return;
+    }
+
+    const lookScale = 1 / Math.max(1, this.getZoomFactor());
+    if (locked) {
+      this.player.yaw -= e.movementX * 0.0022 * lookScale;
+      this.player.pitch = clamp(this.player.pitch - e.movementY * 0.0022 * lookScale, -1.5, 1.5);
       return;
     }
     if (!this.isDraggingLook) return;
@@ -1119,8 +1457,8 @@ export class TerrainEngine {
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
     if (Math.hypot(dx, dy) > 1.5) this.dragMoved = true;
-    this.player.yaw -= dx * 0.004;
-    this.player.pitch = clamp(this.player.pitch - dy * 0.004, -1.5, 1.5);
+    this.player.yaw -= dx * 0.004 * lookScale;
+    this.player.pitch = clamp(this.player.pitch - dy * 0.004 * lookScale, -1.5, 1.5);
   };
 
   private handlePointerLockChange = (): void => {
@@ -1128,8 +1466,8 @@ export class TerrainEngine {
     this.emitHud(true);
   };
 
-  private handleCanvasClick = (): void => {
-    if (this.dragMoved) {
+  private handleCanvasClick = (e: MouseEvent): void => {
+    if (this.dragMoved || e.shiftKey) {
       this.dragMoved = false;
       return;
     }
@@ -1177,6 +1515,7 @@ export class TerrainEngine {
         this.killObj(c.water);
         this.killObj(c.bld);
         c.roads = c.water = c.bld = null;
+        this.releaseChunkLakes(c);
         c.osm = 0;
       }
     }
@@ -1332,6 +1671,7 @@ export class TerrainEngine {
   public setWeather(w: WeatherType): void {
     this.weather = w;
     this.foliageUniforms.uWind.value = w === 'rain' ? 1.55 : w === 'snow' ? 1.1 : w === 'overcast' ? 0.9 : 0.7;
+    this.waterUniforms.uRainFactor.value = w === 'rain' ? 1.0 : w === 'overcast' ? 0.3 : 0.0;
     this.createParticles(w);
     this.applyAtmosphere();
   }
@@ -1429,6 +1769,16 @@ export class TerrainEngine {
   public toggleFlyMode(): void {
     this.player.fly = !this.player.fly;
     this.emitHud(true);
+  }
+
+  public setMaskDebug(enabled: boolean): void {
+    this.maskDebug = enabled;
+    this.terrainUniforms.uMaskDebug.value = enabled ? 1 : 0;
+    this.emitHud(true);
+  }
+
+  public toggleMaskDebug(): void {
+    this.setMaskDebug(!this.maskDebug);
   }
 
   public captureSnapshot(): string {
@@ -2121,6 +2471,7 @@ export class TerrainEngine {
     bg.setRGB(atm.fogColor[0], atm.fogColor[1], atm.fogColor[2]);
     this.fog.color.copy(bg);
     this.fog.density = atm.fogDensity;
+    this.oceanUniforms.uFogDensity.value = atm.fogDensity;
     this.renderer.toneMappingExposure = atm.exposure;
 
     this.skyUniforms.uSunDir.value.set(atm.sunDir[0], atm.sunDir[1], atm.sunDir[2]).normalize();
@@ -2274,6 +2625,9 @@ export class TerrainEngine {
     this.cloudCirrusY = bounds.cirrusBaseY;
 
     const wind = computeCloudWindVector(this.cloudWindSpeedMps, this.cloudWindDirDeg);
+    this.waterUniforms.uWindSpeed.value = this.cloudWindSpeedMps;
+    const wMag = Math.hypot(wind.vx, wind.vz) || 1;
+    this.waterUniforms.uWindDir.value.set(wind.vx / wMag, wind.vz / wMag);
     const stormBoost = this.weather === 'overcast' ? 0.16 : this.weather === 'rain' || this.weather === 'snow' ? 0.24 : 0;
     const effectiveCoverage = clamp(this.cloudCoverage + stormBoost * (1 - this.cloudCoverage * 0.45), 0, 1);
 
@@ -2373,6 +2727,7 @@ export class TerrainEngine {
         uniform sampler3D uShapeTex;
         uniform sampler3D uDetailTex;
         uniform sampler2D uWeatherTex;
+        uniform sampler2D uBlueNoiseTex;
         uniform vec3 uCamRight;
         uniform vec3 uCamUp;
         uniform vec3 uCamForward;
@@ -2414,8 +2769,8 @@ export class TerrainEngine {
           return b0 + ((v - a0) / max(1e-5, a1 - a0)) * (b1 - b0);
         }
 
-        float ign(vec2 p) {
-          return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+        float sampleBlueNoise(vec2 fragCoord) {
+          return texelFetch(uBlueNoiseTex, ivec2(fragCoord) & 63, 0).r;
         }
 
         float hg(float cosTheta, float g) {
@@ -2423,7 +2778,7 @@ export class TerrainEngine {
           return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(0.05, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
         }
 
-        float sampleCloudDensity(vec3 p, float distRatio, bool useDetail, out float outH) {
+        float sampleCloudDensity(vec3 p, float distRatio, bool useDetail, bool applyDistFade, out float outH) {
           vec2 relXZ = p.xz - uCamPos.xz;
           // Subtle spherical Earth-horizon curvature drop at multi-kilometer ranges
           float curveY = p.y + dot(relXZ, relXZ) * (0.5 / 3200000.0);
@@ -2431,6 +2786,9 @@ export class TerrainEngine {
           float h = (curveY - uCloudBaseY) / slabH;
           outH = clamp(h, 0.0, 1.0);
           if (h <= 0.0 || h >= 1.0) return 0.0;
+
+          float distFade = applyDistFade ? smoothstep(1.0, 0.72, distRatio) : 1.0;
+          if (distFade <= 0.002) return 0.0;
 
           vec2 weatherUv = (p.xz - uWindOffset) * 0.00018;
           vec4 wMap = texture(uWeatherTex, weatherUv);
@@ -2440,9 +2798,10 @@ export class TerrainEngine {
           float weatherCov = smoothstep(covThres - 0.16, covThres + 0.34, localCov);
           if (weatherCov <= 0.002) return 0.0;
 
+          float baseStart = wMap.a * 0.10;
           float towerCap = mix(0.42, 1.0, clamp(wMap.g * uTowerBias + (1.0 - uTowerBias) * 0.62, 0.0, 1.0));
-          float cumulusProf = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(towerCap * 0.56, towerCap, h));
-          float deckProf = smoothstep(0.0, 0.18, h) * (1.0 - smoothstep(0.62, 0.98, h));
+          float cumulusProf = smoothstep(baseStart, baseStart + 0.22, h) * (1.0 - smoothstep(towerCap * 0.56, towerCap, h));
+          float deckProf = smoothstep(baseStart * 0.7, baseStart * 0.7 + 0.24, h) * (1.0 - smoothstep(0.62, 0.98, h));
           float heightGrad = mix(deckProf, cumulusProf, uCloudTypeRatio);
           float anvilBand = smoothstep(0.56, 0.82, h) * (1.0 - smoothstep(0.84, 1.0, h));
           heightGrad = max(heightGrad, anvilBand * uAnvilSpread * 0.72);
@@ -2454,8 +2813,8 @@ export class TerrainEngine {
           vec3 macroUVW = q * 0.00034 + vec3(uEvolTime * 0.0055, uEvolTime * 0.0022, -uEvolTime * 0.0038);
           vec4 shape = texture(uShapeTex, macroUVW);
           float lowFreqFbm = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
-          float baseShape = clamp(remap(shape.r, -(1.0 - lowFreqFbm) * 0.76, 1.0, 0.0, 1.0), 0.0, 1.0);
-          baseShape = clamp(baseShape * heightGrad + anvilBand * uAnvilSpread * 0.12, 0.0, 1.0);
+          float baseShape = clamp(remap(shape.r, -(1.0 - lowFreqFbm) * 0.52, 1.0, 0.0, 1.0), 0.0, 1.0);
+          baseShape = clamp(baseShape * heightGrad + anvilBand * uAnvilSpread * 0.10, 0.0, 1.0);
 
           float shaped = clamp(remap(baseShape, 1.0 - weatherCov, 1.0, 0.0, 1.0), 0.0, 1.0);
           if (shaped <= 0.002) return 0.0;
@@ -2466,26 +2825,27 @@ export class TerrainEngine {
             float detFbm = det.r * 0.625 + det.g * 0.25 + det.b * 0.125;
             float detMod = mix(detFbm, 1.0 - detFbm, clamp(h * 2.1, 0.0, 1.0));
             shaped = clamp(
-              remap(shaped, detMod * 0.28 * uDetailStrength * (1.0 - 0.65 * distRatio), 1.0, 0.0, 1.0),
+              remap(shaped, detMod * 0.24 * uDetailStrength * (1.0 - 0.65 * distRatio), 1.0, 0.0, 1.0),
               0.0,
               1.0
             );
           }
 
-          return shaped * uDensityMult * 0.046;
+          float edgeSoft = smoothstep(0.0, 0.22, shaped);
+          shaped *= mix(0.35, 1.0, edgeSoft);
+          return shaped * distFade * uDensityMult * 0.038;
         }
 
-        float marchLightOpticalDepth(vec3 p) {
-          vec3 lDir = normalize(uLightDir);
+        float marchLightOpticalDepth(vec3 p, vec3 lDir) {
           float slabH = max(120.0, uCloudTopY - uCloudBaseY);
-          float stepBase = clamp(slabH * 0.14, 38.0, 145.0);
+          float stepBase = clamp(slabH * 0.16, 42.0, 165.0);
           float tau = 0.0;
           int ls = int(uLightSteps + 0.5);
           for (int i = 0; i < 6; i++) {
             if (i >= ls) break;
             float dist = stepBase * (0.45 + float(i) * float(i) * 0.36);
             float dummyH;
-            float d = sampleCloudDensity(p + lDir * dist, 0.35, false, dummyH);
+            float d = sampleCloudDensity(p + lDir * dist, 0.35, false, false, dummyH);
             tau += d * stepBase * (0.55 + 0.38 * float(i));
           }
           return tau;
@@ -2528,43 +2888,61 @@ export class TerrainEngine {
 
           if (t1 > t0 + 1.0 && uCloudCover > 0.005) {
             float span = t1 - t0;
-            float stepBase = max(18.0, span / max(8.0, uMaxSteps));
-            float t = t0 + stepBase * ign(gl_FragCoord.xy);
-            float cosTheta = dot(rd, normalize(uLightDir));
+            vec3 lDir = normalize(uLightDir);
+            float bn = sampleBlueNoise(gl_FragCoord.xy);
+            float cosTheta = dot(rd, lDir);
             float phase = mix(hg(cosTheta, 0.72), hg(cosTheta, -0.26), 0.34);
 
-            int emptyStreak = 0;
             int maxIter = int(uMaxSteps + 0.5);
-            for (int i = 0; i < 72; i++) {
+            float avgAll = span / max(8.0, uMaxSteps);
+            int emptyStreak = 0;
+            float t = t0;
+
+            for (int i = 0; i < 84; i++) {
               if (i >= maxIter || t >= t1 || transmittance < 0.015) break;
 
-              float stepScale = emptyStreak >= 2 ? 1.48 : 0.92;
-              float stepLen = min(stepBase * stepScale, t1 - t);
+              float remSteps = max(1.0, float(maxIter - i));
+              float avgRem = (t1 - t) / remSteps;
+              float budgetRatio = float(i) / max(1.0, uMaxSteps);
+
+              float fineBase = 28.0 + 0.014 * t;
+              float fineStep = mix(fineBase, max(fineBase, avgRem * 1.02), smoothstep(0.60, 0.95, budgetRatio));
+              float coarseStep = max(fineStep * 2.0, avgAll * 1.45);
+              float stepLen = min(emptyStreak >= 2 ? coarseStep : fineStep, t1 - t);
               if (stepLen <= 0.25) break;
 
-              vec3 pos = uCamPos + rd * t;
-              float distRatio = clamp(t / uMaxCloudDist, 0.0, 1.0);
+              // Full-step toroidal blue-noise + golden-ratio jitter eliminates horizontal raymarch slicing shells
+              float stepJitter = fract(bn + float(i) * 0.61803398875);
+              float sampleT = min(t1, t + stepLen * stepJitter);
+              vec3 pos = uCamPos + rd * sampleT;
+              float distRatio = clamp(sampleT / uMaxCloudDist, 0.0, 1.0);
               float hNorm;
-              float dens = sampleCloudDensity(pos, distRatio, true, hNorm);
+              float dens = sampleCloudDensity(pos, distRatio, true, true, hNorm);
 
               // Smooth near-camera fly-through fade & soft mountain contact feathering
-              float nearFade = smoothstep(2.5, 42.0, t);
-              float rockFade = hitTerrain ? smoothstep(0.0, min(65.0, stepLen * 2.2), sceneDist - t) : 1.0;
+              float nearFade = smoothstep(2.5, 42.0, sampleT);
+              float rockFade = hitTerrain ? smoothstep(0.0, min(65.0, stepLen * 2.2), sceneDist - sampleT) : 1.0;
               dens *= nearFade * rockFade;
 
-              if (dens > 0.00012) {
+              if (dens > 0.00008) {
+                if (emptyStreak >= 2) {
+                  t = max(t, sampleT - fineStep * 1.5);
+                  emptyStreak = 0;
+                  continue;
+                }
                 emptyStreak = 0;
-                float tauLight = marchLightOpticalDepth(pos);
+
+                float tauLight = marchLightOpticalDepth(pos, lDir);
                 float beer = exp(-tauLight * 1.12) * 0.72 + exp(-tauLight * 0.26) * 0.28;
+                float powder = 1.0 - 0.58 * exp(-tauLight * 2.2 - dens * 42.0);
                 float tauStep = dens * stepLen;
-                float powder = 1.0 - 0.62 * exp(-tauStep * 2.4);
 
                 vec3 directScat = uLightColor * uLightIntensity * beer * mix(1.0, powder, 0.65) * phase * 2.45;
                 float ambHeight = mix(0.28, 1.0, hNorm);
                 vec3 ambScat = mix(uAmbientGround, uAmbientSky, ambHeight) * (0.65 + 0.35 * exp(-dens * 12.0));
                 vec3 sampleCol = directScat + ambScat;
 
-                float aerial = 1.0 - exp(-t * uFogDensity * 0.42);
+                float aerial = 1.0 - exp(-sampleT * uFogDensity * 0.42);
                 sampleCol = mix(sampleCol, uHorizonColor, clamp(aerial * 0.85, 0.0, 0.92));
 
                 float stepT = exp(-tauStep);
@@ -2591,8 +2969,9 @@ export class TerrainEngine {
               float cirrusDens = clamp((s1 * 0.66 + s2 * 0.34 - 0.18) / 0.72, 0.0, 1.0);
               float horFade = smoothstep(0.015, 0.11, abs(rd.y));
               float nearCirFade = smoothstep(10.0, 120.0, tCir);
+              float farCirFade = smoothstep(38500.0, 29000.0, tCir);
               float rockCirFade = hitTerrain ? smoothstep(0.0, 140.0, sceneDist - tCir) : 1.0;
-              float cAlpha = clamp(cirrusDens * uCirrusAmount * horFade * nearCirFade * rockCirFade * 0.72, 0.0, 0.82);
+              float cAlpha = clamp(cirrusDens * uCirrusAmount * horFade * nearCirFade * farCirFade * rockCirFade * 0.72, 0.0, 0.82);
 
               if (cAlpha > 0.004) {
                 float cCos = max(dot(rd, normalize(uLightDir)), 0.0);
@@ -2667,9 +3046,10 @@ export class TerrainEngine {
           float weatherCov = smoothstep(covThres - 0.16, covThres + 0.34, localCov);
           if (weatherCov <= 0.002) return 0.0;
 
+          float baseStart = wMap.a * 0.10;
           float towerCap = mix(0.42, 1.0, clamp(wMap.g * uTowerBias + (1.0 - uTowerBias) * 0.62, 0.0, 1.0));
-          float cumulusProf = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(towerCap * 0.56, towerCap, h));
-          float deckProf = smoothstep(0.0, 0.18, h) * (1.0 - smoothstep(0.62, 0.98, h));
+          float cumulusProf = smoothstep(baseStart, baseStart + 0.22, h) * (1.0 - smoothstep(towerCap * 0.56, towerCap, h));
+          float deckProf = smoothstep(baseStart * 0.7, baseStart * 0.7 + 0.24, h) * (1.0 - smoothstep(0.62, 0.98, h));
           float heightGrad = mix(deckProf, cumulusProf, uCloudTypeRatio);
           float anvilBand = smoothstep(0.56, 0.82, h) * (1.0 - smoothstep(0.84, 1.0, h));
           heightGrad = max(heightGrad, anvilBand * uAnvilSpread * 0.72);
@@ -2680,11 +3060,13 @@ export class TerrainEngine {
           vec3 macroUVW = q * 0.00034 + vec3(uEvolTime * 0.0055, uEvolTime * 0.0022, -uEvolTime * 0.0038);
           vec4 shape = texture(uShapeTex, macroUVW);
           float lowFreqFbm = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
-          float baseShape = clamp(remap(shape.r, -(1.0 - lowFreqFbm) * 0.76, 1.0, 0.0, 1.0), 0.0, 1.0);
-          baseShape = clamp(baseShape * heightGrad + anvilBand * uAnvilSpread * 0.12, 0.0, 1.0);
+          float baseShape = clamp(remap(shape.r, -(1.0 - lowFreqFbm) * 0.52, 1.0, 0.0, 1.0), 0.0, 1.0);
+          baseShape = clamp(baseShape * heightGrad + anvilBand * uAnvilSpread * 0.10, 0.0, 1.0);
 
           float shaped = clamp(remap(baseShape, 1.0 - weatherCov, 1.0, 0.0, 1.0), 0.0, 1.0);
-          return shaped * uDensityMult * 0.046;
+          float edgeSoft = smoothstep(0.0, 0.22, shaped);
+          shaped *= mix(0.35, 1.0, edgeSoft);
+          return shaped * uDensityMult * 0.038;
         }
 
         void main() {
@@ -2732,6 +3114,7 @@ export class TerrainEngine {
         uniform sampler2D tSceneColor;
         uniform sampler2D tSceneDepth;
         uniform sampler2D tCloudTex;
+        uniform sampler2D uBlueNoiseTex;
         uniform vec2 uFullRes;
         uniform vec2 uCloudRes;
         uniform float uCamNear;
@@ -2747,39 +3130,36 @@ export class TerrainEngine {
           return (2.0 * uCamNear * uCamFar) / max(1e-4, uCamFar + uCamNear - ndcZ * (uCamFar - uCamNear));
         }
 
-        float compIgn(vec2 p) {
-          return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-        }
-
         void main() {
           vec4 sceneCol = texture2D(tSceneColor, vUv);
           float centerD = texture2D(tSceneDepth, vUv).r;
           float centerZ = linearizeDepth(centerD);
 
-          // Depth-aware bilateral upsample keeps mountain ridges crisp against clouds
+          // 3x3 tent depth-aware bilateral upsample removes Nyquist blue noise while keeping mountain ridges crisp
           vec2 texel = 1.0 / max(vec2(1.0), uCloudRes);
-          vec4 cloudSum = texture2D(tCloudTex, vUv) * 0.4;
-          float wSum = 0.4;
+          vec4 cloudSum = vec4(0.0);
+          float wSum = 0.0;
 
-          vec2 offs[4];
-          offs[0] = vec2(-texel.x, 0.0);
-          offs[1] = vec2(texel.x, 0.0);
-          offs[2] = vec2(0.0, -texel.y);
-          offs[3] = vec2(0.0, texel.y);
-
-          for (int i = 0; i < 4; i++) {
-            vec2 sUv = clamp(vUv + offs[i], vec2(0.001), vec2(0.999));
-            float sZ = linearizeDepth(texture2D(tSceneDepth, sUv).r);
-            float relDiff = abs(sZ - centerZ) / max(2.0, centerZ);
-            float w = 0.15 * exp(-relDiff * 18.0);
-            cloudSum += texture2D(tCloudTex, sUv) * w;
-            wSum += w;
+          for (int oy = -1; oy <= 1; oy++) {
+            float wy = (oy == 0) ? 2.0 : 1.0;
+            for (int ox = -1; ox <= 1; ox++) {
+              float wx = (ox == 0) ? 2.0 : 1.0;
+              vec2 sUv = clamp(vUv + vec2(float(ox), float(oy)) * texel, vec2(0.001), vec2(0.999));
+              float sZ = linearizeDepth(texture2D(tSceneDepth, sUv).r);
+              float relDiff = abs(sZ - centerZ) / max(2.0, centerZ);
+              float w = (wx * wy) * exp(-relDiff * 20.0);
+              cloudSum += texture2D(tCloudTex, sUv) * w;
+              wSum += w;
+            }
           }
           vec4 cloudSample = cloudSum / max(1e-4, wSum);
           vec3 cloudRadiance = cloudSample.rgb;
           float cloudT = clamp(cloudSample.a, 0.0, 1.0);
 
-          // Screen-space crepuscular sunbeams: 24 IGN-jittered radial taps with crisp ray contrast
+          vec2 bnUv = (floor(gl_FragCoord.xy) + 0.5) / 64.0;
+          vec2 bn = texture2D(uBlueNoiseTex, bnUv).rg;
+
+          // Screen-space crepuscular sunbeams: 28 blue-noise-jittered radial taps with crisp ray contrast
           vec3 shaftsCol = vec3(0.0);
           if (uGodRayStrength > 0.005 && uSunRayVis > 0.005) {
             vec2 toSun = uSunScreenPos - vUv;
@@ -2797,7 +3177,7 @@ export class TerrainEngine {
               vec2 dirToSun = toSun / rawLen;
               const int NUM_RAY_TAPS = 28;
               vec2 stepUv = dirToSun * (marchSpan / float(NUM_RAY_TAPS));
-              vec2 rayUv = vUv + stepUv * compIgn(gl_FragCoord.xy);
+              vec2 rayUv = vUv + stepUv * bn.r;
               float decay = 1.0;
               float shaftAcc = 0.0;
               float weightAcc = 0.0;
@@ -2831,10 +3211,8 @@ export class TerrainEngine {
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
 
-          // Final 8-bit triangular dither eliminates contour banding in deep night skies & gradients
-          float d1 = compIgn(gl_FragCoord.xy);
-          float d2 = compIgn(gl_FragCoord.xy + vec2(17.0, 31.0));
-          gl_FragColor.rgb += (d1 + d2 - 1.0) * (1.15 / 255.0);
+          // Final 8-bit triangular blue-noise dither eliminates contour banding in deep night skies & gradients
+          gl_FragColor.rgb += (bn.r + bn.g - 1.0) * (1.15 / 255.0);
         }
       `,
     });
@@ -2956,12 +3334,30 @@ export class TerrainEngine {
     return triH(c.H, u * 255, v * 255);
   }
 
-  private terrainMaterial(map: THREE.Texture): THREE.MeshLambertMaterial {
+  private createMaskTexture(mask: Uint8Array): THREE.DataTexture {
+    const tex = new THREE.DataTexture(mask, MASK_SIZE, MASK_SIZE, THREE.RedFormat, THREE.UnsignedByteType);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.minFilter = THREE.NearestFilter;
+    tex.magFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.flipY = false;
+    tex.unpackAlignment = 1;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  private terrainMaterial(map: THREE.Texture, maskTex?: THREE.DataTexture | null): THREE.MeshLambertMaterial {
     const m = new THREE.MeshLambertMaterial({ map, side: THREE.FrontSide });
-    m.customProgramCacheKey = () => 'terrain-shader-v6';
+    m.customProgramCacheKey = () => 'terrain-shader-v9';
     m.onBeforeCompile = (sh) => {
       sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
       sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
+      sh.uniforms.uMaskDebug = this.terrainUniforms.uMaskDebug;
+      sh.uniforms.uOceanActive = this.terrainUniforms.uOceanActive;
+      sh.uniforms.uZoomScale = this.terrainUniforms.uZoomScale;
+      sh.uniforms.uMaskTex = { value: maskTex ?? this.dummyMaskTex };
       sh.uniforms.uSunDir = this.terrainUniforms.uSunDir;
       sh.uniforms.uCloudShadowMap = this.terrainUniforms.uCloudShadowMap;
       sh.uniforms.uShadowCenterXZ = this.terrainUniforms.uShadowCenterXZ;
@@ -2972,10 +3368,10 @@ export class TerrainEngine {
       sh.uniforms.uCloudTopY = this.terrainUniforms.uCloudTopY;
 
       sh.vertexShader = sh.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vWP; varying vec3 vWNorm;')
+        .replace('#include <common>', '#include <common>\nvarying vec3 vWP; varying vec3 vWNorm; varying vec2 vMaskUv;')
         .replace(
           '#include <begin_vertex>',
-          '#include <begin_vertex>\nvWP=(modelMatrix*vec4(position,1.0)).xyz; vWNorm=normalize((modelMatrix*vec4(normal,0.0)).xyz);'
+          '#include <begin_vertex>\nvWP=(modelMatrix*vec4(position,1.0)).xyz; vWNorm=normalize((modelMatrix*vec4(normal,0.0)).xyz); vMaskUv=vec2(uv.x, 1.0 - uv.y);'
         );
       sh.fragmentShader = sh.fragmentShader
         .replace(
@@ -2983,8 +3379,13 @@ export class TerrainEngine {
           `#include <common>
           varying vec3 vWP;
           varying vec3 vWNorm;
+          varying vec2 vMaskUv;
           uniform sampler2D noiseTex;
+          uniform sampler2D uMaskTex;
           uniform float uShaderQuality;
+          uniform float uMaskDebug;
+          uniform float uOceanActive;
+          uniform float uZoomScale;
           uniform vec3 uSunDir;
           uniform sampler2D uCloudShadowMap;
           uniform vec2 uShadowCenterXZ;
@@ -3008,13 +3409,24 @@ export class TerrainEngine {
             float aboveFade = smoothstep(uCloudTopY, uCloudBaseY, wp.y);
             float atten = (1.0 - cloudT) * uCloudShadowStrength * aboveFade;
             return clamp(1.0 - atten, 0.08, 1.0);
+          }
+
+          vec3 maskIdToColor(float id) {
+            if (id < 0.5) return vec3(0.88, 0.14, 0.14); // Excluded = red
+            if (id < 1.5) return vec3(0.46, 0.86, 0.32); // Meadow = light green
+            if (id < 2.5) return vec3(0.52, 0.58, 0.18); // Shrub = olive
+            if (id < 3.5) return vec3(0.06, 0.40, 0.14); // Forest = dark green
+            if (id < 4.5) return vec3(0.56, 0.58, 0.62); // Rock = grey
+            if (id < 5.5) return vec3(0.84, 0.68, 0.40); // AridScrub = tan
+            return vec3(0.10, 0.44, 0.96);               // Water = blue
           }`
         )
         .replace(
           '#include <map_fragment>',
           `#include <map_fragment>
           float camD = length(vWP - cameraPosition);
-          float dm = 1.0 - smoothstep(150.0, 720.0, camD);
+          float zoomS = max(1.0, uZoomScale);
+          float dm = 1.0 - smoothstep(150.0 * zoomS, 720.0 * zoomS, camD);
           float vNy = vWNorm.y;
 
           if (uShaderQuality < 0.5) {
@@ -3054,6 +3466,22 @@ export class TerrainEngine {
 
             // Subtle slope crevice grounding
             diffuseColor.rgb *= 0.90 + 0.10 * clamp(vNy, 0.0, 1.0);
+          }
+
+          // Smooth depth-tinted coastal seabed transition so submerged satellite pixels never appear black or boxy
+          if (uOceanActive > 0.5 && vWP.y < 0.18) {
+            float wetBand = smoothstep(0.18, -0.22, vWP.y);
+            float bedDepth = clamp(-vWP.y / 6.0, 0.0, 1.0);
+            vec3 wetSand = diffuseColor.rgb * 0.62 + vec3(0.14, 0.12, 0.09);
+            vec3 shallowBed = vec3(0.08, 0.34, 0.37);
+            vec3 deepBed = vec3(0.015, 0.075, 0.14);
+            vec3 seabedCol = mix(wetSand, mix(shallowBed, deepBed, bedDepth), smoothstep(0.04, 0.55, max(0.0, -vWP.y)));
+            diffuseColor.rgb = mix(diffuseColor.rgb, seabedCol, wetBand * 0.86);
+          }
+
+          if (uMaskDebug > 0.5) {
+            float maskId = floor(texture2D(uMaskTex, clamp(vMaskUv, 0.0, 1.0)).r * 255.0 + 0.5);
+            diffuseColor.rgb = mix(diffuseColor.rgb, maskIdToColor(maskId), 0.74);
           }`
         )
         .replace(
@@ -3062,108 +3490,6 @@ export class TerrainEngine {
           float cShadow = sampleWorldCloudShadow(vWP);
           reflectedLight.directDiffuse *= cShadow;
           reflectedLight.indirectDiffuse *= mix(vec3(0.54, 0.60, 0.72), vec3(1.0), cShadow);`
-        );
-    };
-    return m;
-  }
-
-  private waterMaterial(): THREE.MeshLambertMaterial {
-    const m = new THREE.MeshLambertMaterial({
-      vertexColors: true,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -4,
-      polygonOffsetUnits: -4,
-    });
-    m.customProgramCacheKey = () => 'osm-water-shader-v2';
-    m.onBeforeCompile = (sh) => {
-      sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
-      sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
-      sh.uniforms.uSunDir = this.terrainUniforms.uSunDir;
-      sh.uniforms.uSunGlow = this.terrainUniforms.uSunGlow;
-      sh.uniforms.uSunDirectVis = this.terrainUniforms.uSunDirectVis;
-      sh.uniforms.uMoonDir = this.terrainUniforms.uMoonDir;
-      sh.uniforms.uMoonLightColor = this.terrainUniforms.uMoonLightColor;
-      sh.uniforms.uMoonLightFactor = this.terrainUniforms.uMoonLightFactor;
-      sh.uniforms.uTime = this.foliageUniforms.uTime;
-      sh.uniforms.uCloudShadowMap = this.terrainUniforms.uCloudShadowMap;
-      sh.uniforms.uShadowCenterXZ = this.terrainUniforms.uShadowCenterXZ;
-      sh.uniforms.uShadowSpanM = this.terrainUniforms.uShadowSpanM;
-      sh.uniforms.uCloudCover = this.terrainUniforms.uCloudCover;
-      sh.uniforms.uCloudShadowStrength = this.terrainUniforms.uCloudShadowStrength;
-      sh.uniforms.uCloudBaseY = this.terrainUniforms.uCloudBaseY;
-      sh.uniforms.uCloudTopY = this.terrainUniforms.uCloudTopY;
-
-      sh.vertexShader = sh.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vWaterWP;')
-        .replace(
-          '#include <begin_vertex>',
-          '#include <begin_vertex>\nvWaterWP=(modelMatrix*vec4(position,1.0)).xyz;'
-        );
-      sh.fragmentShader = sh.fragmentShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-          varying vec3 vWaterWP;
-          uniform sampler2D noiseTex;
-          uniform float uShaderQuality;
-          uniform vec3 uSunDir;
-          uniform vec3 uSunGlow;
-          uniform float uSunDirectVis;
-          uniform vec3 uMoonDir;
-          uniform vec3 uMoonLightColor;
-          uniform float uMoonLightFactor;
-          uniform float uTime;
-          uniform sampler2D uCloudShadowMap;
-          uniform vec2 uShadowCenterXZ;
-          uniform float uShadowSpanM;
-          uniform float uCloudCover;
-          uniform float uCloudShadowStrength;
-          uniform float uCloudBaseY;
-          uniform float uCloudTopY;
-
-          float sampleWaterCloudShadow(vec3 wp) {
-            if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
-            float sy = max(0.16, uSunDir.y);
-            float elevBelow = max(0.0, uCloudBaseY - wp.y);
-            vec2 baseXZ = wp.xz + uSunDir.xz * (elevBelow / sy);
-            vec2 sUv = (baseXZ - uShadowCenterXZ) / max(100.0, uShadowSpanM) + 0.5;
-            vec2 edgeDist = abs(sUv - 0.5) * 2.0;
-            float mapValid = 1.0 - smoothstep(0.84, 1.0, max(edgeDist.x, edgeDist.y));
-            float tMap = texture2D(uCloudShadowMap, clamp(sUv, vec2(0.002), vec2(0.998))).r;
-            float fallbackT = 1.0 - uCloudCover * 0.45;
-            float cloudT = mix(fallbackT, tMap, mapValid);
-            float aboveFade = smoothstep(uCloudTopY, uCloudBaseY, wp.y);
-            float atten = (1.0 - cloudT) * uCloudShadowStrength * aboveFade;
-            return clamp(1.0 - atten, 0.08, 1.0);
-          }`
-        )
-        .replace(
-          '#include <lights_fragment_end>',
-          `#include <lights_fragment_end>
-          float wCloudShadow = sampleWaterCloudShadow(vWaterWP);
-          reflectedLight.directDiffuse *= wCloudShadow;
-          reflectedLight.indirectDiffuse *= mix(vec3(0.58, 0.64, 0.76), vec3(1.0), wCloudShadow);`
-        )
-        .replace(
-          '#include <opaque_fragment>',
-          `if (uShaderQuality > 0.5) {
-            vec3 viewToFrag = normalize(vWaterWP - cameraPosition);
-            float r1 = texture2D(noiseTex, vWaterWP.xz * 0.045 + vec2(uTime * 0.015, uTime * 0.008)).r - 0.5;
-            float r2 = texture2D(noiseTex, vWaterWP.xz * 0.11 - vec2(uTime * 0.012, -uTime * 0.016)).r - 0.5;
-            vec3 waterN = normalize(vec3(r1 * 0.12, 1.0, r2 * 0.12));
-            vec3 refl = reflect(viewToFrag, waterN);
-            float fresnel = mix(0.18, 0.95, pow(1.0 - clamp(-viewToFrag.y, 0.0, 1.0), 3.2));
-            if (uSunDir.y > -0.02 && uSunDirectVis > 0.01) {
-              float spec = pow(max(dot(refl, normalize(uSunDir)), 0.0), 64.0);
-              outgoingLight += uSunGlow * spec * fresnel * 0.75 * uSunDirectVis * wCloudShadow * smoothstep(-0.02, 0.15, uSunDir.y);
-            }
-            if (uMoonLightFactor > 0.01 && uMoonDir.y > -0.01) {
-              float moonSpec = pow(max(dot(refl, normalize(uMoonDir)), 0.0), 72.0);
-              outgoingLight += uMoonLightColor * moonSpec * fresnel * uMoonLightFactor * 0.85;
-            }
-          }
-          #include <opaque_fragment>`
         );
     };
     return m;
@@ -3241,50 +3567,356 @@ export class TerrainEngine {
     c.B = B;
     c.H2 = H2;
     c.carved = false;
+    const dem = detectDemWaterGrid(c.H, TILE_RES);
+    c.demWater = dem.grid;
+    c.demCoastalCount = dem.coastalCount;
+    c.demLakeCount = dem.lakeCount;
+    if (dem.coastalCount >= 12) {
+      this.oceanMaskDirty = true;
+    }
+    this.carveCoastalSeabedOnChunk(c);
   }
 
-  private carveChunk(c: ChunkData, rivers: Array<{ tags: Record<string, string>; geometry: Array<{ lat: number; lon: number }> }>, depth: number): void {
-    if (!c.H || !c.H2 || !c.B) return;
+  /**
+   * Depresses flat 0m Terrarium ocean & nearshore coastal shelves cleanly beneath y = 0m
+   * using OpenFreeMap vector ocean polygons + DEM coastal sea so ocean triangles never z-fight
+   * or protrude above sea level as jagged tan polygons.
+   */
+  private carveCoastalSeabedOnChunk(c: ChunkData): void {
+    if (!c.H2) return;
+    const hasVecOcean = !!(c.oceanMask && (c.oceanPixelCount ?? 0) > 0);
+    const hasDemOcean = (c.demCoastalCount ?? 0) > 0;
+    if (!hasVecOcean && !hasDemOcean) return;
+
+    const H2 = c.H2;
+    const om = hasVecOcean ? c.oceanMask! : null;
+    const dw = c.demWater;
+    const scaleM = (MASK_SIZE - 1) / (TILE_RES - 1);
+
+    for (let j = 0; j < TILE_RES; j++) {
+      const mv = j * scaleM;
+      const mv0 = Math.min(MASK_SIZE - 1, mv | 0);
+      const mv1 = Math.min(MASK_SIZE - 1, mv0 + 1);
+      const mfy = mv - mv0;
+      const rowOff = j * TILE_RES;
+      const mRow0 = mv0 * MASK_SIZE;
+      const mRow1 = mv1 * MASK_SIZE;
+
+      for (let i = 0; i < TILE_RES; i++) {
+        const idx = rowOff + i;
+        const h = H2[idx];
+        if (h >= 1.2) continue;
+
+        let oceanPoly = 0;
+        if (om) {
+          const mu = i * scaleM;
+          const mu0 = Math.min(MASK_SIZE - 1, mu | 0);
+          const mu1 = Math.min(MASK_SIZE - 1, mu0 + 1);
+          const mfx = mu - mu0;
+          oceanPoly =
+            (om[mRow0 + mu0] * (1 - mfx) + om[mRow0 + mu1] * mfx) * (1 - mfy) +
+            (om[mRow1 + mu0] * (1 - mfx) + om[mRow1 + mu1] * mfx) * mfy;
+        }
+
+        const isDemSea = dw ? dw[idx] === DemWaterType.CoastalSea : false;
+        const polyW = clamp((oceanPoly - 0.32) / 0.52, 0, 1);
+        const seaW = isDemSea ? Math.max(polyW, 0.85) : polyW;
+        if (seaW <= 0) continue;
+
+        const tElev = clamp((1.2 - h) / 0.95, 0, 1);
+        const elevW = tElev * tElev * (3 - 2 * tElev);
+        const targetDepth = -0.55 - 2.6 * seaW;
+        const carved = h + (Math.min(h, targetDepth) - h) * elevW * seaW;
+        H2[idx] = Math.min(h, carved);
+      }
+    }
+  }
+
+  private chunkBBox(c: ChunkData): BBox2D {
     const ox = (c.x - this.tx0) * this.cs;
     const oz = (c.y - this.ty0) * this.cs;
-    const pm = this.cs / 255;
-    const cut = new Float32Array(TILE_RES * TILE_RES);
-    const origin = { tx0: this.tx0, ty0: this.ty0, cs: this.cs };
+    return { minX: ox, minZ: oz, maxX: ox + this.cs, maxZ: oz + this.cs };
+  }
 
-    for (const el of rivers) {
-      const widthM = ({ river: 70, canal: 40, stream: 35 } as Record<string, number>)[el.tags.waterway] || 35;
-      const wp = widthM / pm;
-      const pts = el.geometry.map((g) => {
-        const p = toXZ(g.lat, g.lon, origin);
-        return [(p[0] - ox) / pm, (p[1] - oz) / pm];
-      });
-      for (let s = 0; s < pts.length - 1; s++) {
-        const [ax, az] = pts[s];
-        const [bx, bz] = pts[s + 1];
-        const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, bz - az) / 1.5));
-        for (let t = 0; t <= n; t++) {
-          const cx = ax + ((bx - ax) * t) / n;
-          const cz = az + ((bz - az) * t) / n;
-          if (cx < -wp || cz < -wp || cx > 255 + wp || cz > 255 + wp) continue;
-          const k0 = clamp(Math.round(cx), 0, 255) + clamp(Math.round(cz), 0, 255) * TILE_RES;
-          const d0 = depth * clamp((c.B[k0] - c.H[k0]) / 120, 0.15, 1);
-          const j0 = Math.max(0, Math.floor(cz - wp));
-          const j1 = Math.min(255, Math.ceil(cz + wp));
-          const i0 = Math.max(0, Math.floor(cx - wp));
-          const i1 = Math.min(255, Math.ceil(cx + wp));
-          for (let j = j0; j <= j1; j++) {
-            for (let i = i0; i <= i1; i++) {
-              const d = Math.hypot(i - cx, j - cz) / wp;
-              if (d >= 1) continue;
-              const v = d0 * (1 - d * d);
-              if (v > cut[j * TILE_RES + i]) cut[j * TILE_RES + i] = v;
-            }
+  private stampWaterOnChunkMask(c: ChunkData): void {
+    if (!c.mask) return;
+    // 1. Stamp DEM-detected flat inland lakes & coastal sea onto biome mask immediately (all LODs)
+    if (c.demWater && ((c.demCoastalCount ?? 0) > 0 || (c.demLakeCount ?? 0) > 0)) {
+      const ratio = (TILE_RES - 1) / (MASK_SIZE - 1);
+      for (let my = 0; my < MASK_SIZE; my++) {
+        const dy = Math.round(my * ratio);
+        const rowM = my * MASK_SIZE;
+        const rowD = dy * TILE_RES;
+        for (let mx = 0; mx < MASK_SIZE; mx++) {
+          const dx = Math.round(mx * ratio);
+          if (c.demWater[rowD + dx] !== DemWaterType.None) {
+            c.mask[rowM + mx] = BiomeCell.Water;
           }
         }
       }
     }
-    for (let k = 0; k < TILE_RES * TILE_RES; k++) c.H2[k] -= cut[k];
-    c.carved = true;
+
+    // 2. Attach & stamp any known global OSM water polygons/waterways overlapping this chunk
+    const ox = (c.x - this.tx0) * this.cs;
+    const oz = (c.y - this.ty0) * this.cs;
+    const cBox = this.chunkBBox(c);
+    const polys: WaterPolygon[] = [];
+    const ways: WaterwayFeature[] = [];
+
+    for (const poly of this.osmWaterPolygons.values()) {
+      if (!bboxOverlaps(poly.bbox, cBox, 8)) continue;
+      polys.push(poly);
+      const outerUv = poly.outer.map(([x, z]) => [(x - ox) / this.cs, (z - oz) / this.cs] as [number, number]);
+      const holesUv = poly.holes.map((h) => h.map(([x, z]) => [(x - ox) / this.cs, (z - oz) / this.cs] as [number, number]));
+      excludePolygonWithHolesOnMask(c.mask, outerUv, holesUv, MASK_SIZE, BiomeCell.Water);
+    }
+
+    for (const ww of this.osmWaterways.values()) {
+      if (!bboxOverlaps(ww.bbox, cBox, ww.exclusionHalfWidthM + 8)) continue;
+      ways.push(ww);
+      const radUv = ww.exclusionHalfWidthM / this.cs;
+      for (let i = 0; i < ww.points.length - 1; i++) {
+        excludeSegmentOnMask(
+          c.mask,
+          (ww.points[i][0] - ox) / this.cs,
+          (ww.points[i][1] - oz) / this.cs,
+          (ww.points[i + 1][0] - ox) / this.cs,
+          (ww.points[i + 1][1] - oz) / this.cs,
+          radUv,
+          MASK_SIZE,
+          BiomeCell.Water
+        );
+      }
+    }
+
+    c.waterPolys = polys;
+    c.waterways = ways;
+    c.waterBandMask = buildWaterBandMask(c.mask, MASK_SIZE, true, 1);
+    if (c.maskTex) {
+      c.maskTex.needsUpdate = true;
+    }
+  }
+
+  private evaluateWaterEdgeDistAt(
+    x: number,
+    z: number,
+    rawY: number,
+    c: ChunkData,
+    u: number,
+    v: number
+  ): number {
+    let minEdgeDist = Infinity;
+
+    // 1. Hard DEM water check (coastal sea & Terrarium flat lakes, active before OSM loads and at all LODs)
+    if (c.demWater) {
+      const gx = clamp(u * (TILE_RES - 1), 0, TILE_RES - 1.001);
+      const gz = clamp(v * (TILE_RES - 1), 0, TILE_RES - 1.001);
+      const ix = gx | 0;
+      const iz = gz | 0;
+      const cell00 = c.demWater[iz * TILE_RES + ix];
+      const cell10 = c.demWater[iz * TILE_RES + Math.min(TILE_RES - 1, ix + 1)];
+      const cell01 = c.demWater[Math.min(TILE_RES - 1, iz + 1) * TILE_RES + ix];
+      const cell11 = c.demWater[Math.min(TILE_RES - 1, iz + 1) * TILE_RES + Math.min(TILE_RES - 1, ix + 1)];
+      const nearCenter = c.demWater[Math.round(gz) * TILE_RES + Math.round(gx)];
+      if (nearCenter !== DemWaterType.None) return 0;
+      const hasCoastalNb =
+        cell00 === DemWaterType.CoastalSea ||
+        cell10 === DemWaterType.CoastalSea ||
+        cell01 === DemWaterType.CoastalSea ||
+        cell11 === DemWaterType.CoastalSea;
+      if (hasCoastalNb && rawY <= 0.38 && rawY >= -15) return 0;
+      if (cell00 !== DemWaterType.None || cell10 !== DemWaterType.None || cell01 !== DemWaterType.None || cell11 !== DemWaterType.None) {
+        minEdgeDist = Math.min(minEdgeDist, (this.cs / (TILE_RES - 1)) * 0.45);
+      }
+    }
+
+    // 2. Hard OSM polygon-with-holes safety net (lakes, reservoirs, wide riverbanks; islands in holes stay dry!)
+    const polys = c.waterPolys;
+    if (polys && polys.length) {
+      for (let i = 0; i < polys.length; i++) {
+        const poly = polys[i];
+        if (
+          x < poly.bbox.minX - 6 ||
+          x > poly.bbox.maxX + 6 ||
+          z < poly.bbox.minZ - 6 ||
+          z > poly.bbox.maxZ + 6
+        ) {
+          continue;
+        }
+        if (pointInPolygonWithHoles(x, z, poly)) return 0;
+        const dEdge = distanceToPolygonBoundary(x, z, poly);
+        if (poly.waterLevel !== null && rawY <= poly.waterLevel + 0.04 && dEdge <= 4.0) {
+          return 0;
+        }
+        if (dEdge < minEdgeDist) minEdgeDist = dEdge;
+      }
+    }
+
+    // 3. Hard OSM waterway centerline safety net (channel half-width + independent 1.5m margin)
+    const ways = c.waterways;
+    if (ways && ways.length) {
+      for (let i = 0; i < ways.length; i++) {
+        const ww = ways[i];
+        const pad = ww.exclusionHalfWidthM + 6;
+        if (
+          x < ww.bbox.minX - pad ||
+          x > ww.bbox.maxX + pad ||
+          z < ww.bbox.minZ - pad ||
+          z > ww.bbox.maxZ + pad
+        ) {
+          continue;
+        }
+        const dCenter = distanceToPolyline(x, z, ww.points);
+        if (dCenter <= ww.exclusionHalfWidthM) return 0;
+        if (ww.samples && dCenter <= ww.exclusionHalfWidthM + 3.0) {
+          let bestSmpY = Infinity;
+          let bestSmpD2 = Infinity;
+          for (let s = 0; s < ww.samples.length; s++) {
+            const smp = ww.samples[s];
+            const sd2 = (smp.x - x) * (smp.x - x) + (smp.z - z) * (smp.z - z);
+            if (sd2 < bestSmpD2) {
+              bestSmpD2 = sd2;
+              bestSmpY = smp.y;
+            }
+          }
+          if (rawY <= bestSmpY + 0.02) return 0;
+        }
+        const halfBase = Math.max(
+          ww.channelWidthM * 0.5,
+          WATER_WIDTH_CONFIG.exclusionMinHalfWidths[ww.waterwayType] ?? 1.5
+        );
+        const edgeDist = Math.max(0.01, dCenter - halfBase);
+        if (edgeDist < minEdgeDist) minEdgeDist = edgeDist;
+      }
+    }
+
+    return minEdgeDist;
+  }
+
+  private sampleUncarvedHeight(x: number, z: number, hint?: ChunkData): number | null {
+    const cx = Math.floor(x / this.cs) + this.tx0;
+    const cz = Math.floor(z / this.cs) + this.ty0;
+    let c = this.chunks.get(`${cx},${cz}`);
+    if (!c || !c.H) {
+      c = hint;
+      if (!c || !c.H) return null;
+    }
+    const u = clamp((x - (c.x - this.tx0) * this.cs) / this.cs, 0, 1);
+    const v = clamp((z - (c.y - this.ty0) * this.cs) / this.cs, 0, 1);
+    const raw = c.H[Math.round(v * 255) * TILE_RES + Math.round(u * 255)];
+    if (!c.B || this.reliefBoost === 0) return raw;
+    const bVal = c.B[Math.round(v * 255) * TILE_RES + Math.round(u * 255)];
+    const px = u * 255;
+    const py = v * 255;
+    let w = clamp(Math.min(px, py, 255 - px, 255 - py) / 10, 0, 1);
+    w = w * w * (3 - 2 * w);
+    return raw + this.reliefBoost * w * (raw - bVal);
+  }
+
+  private upsertLakeMesh(poly: WaterPolygon, waterY: number): void {
+    const existing = this.lakeMeshes.get(poly.osmKey);
+    if (existing && Math.abs(existing.waterY - waterY) < 0.05) return;
+    if (existing) {
+      this.waterBodiesGroup.remove(existing.mesh);
+      existing.mesh.geometry.dispose();
+      this.lakeMeshes.delete(poly.osmKey);
+    }
+    const geo = buildLakeGeometry(poly, waterY);
+    if (!geo) return;
+    const mesh = new THREE.Mesh(geo, this.sharedWaterMat);
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    mesh.renderOrder = 1;
+    this.waterBodiesGroup.add(mesh);
+    this.lakeMeshes.set(poly.osmKey, { mesh, poly, waterY });
+  }
+
+  private releaseChunkLakes(c: ChunkData): void {
+    if (!c.lakeKeys || !c.lakeKeys.length) return;
+    c.lakeKeys = [];
+    this.pruneOrphanedLakes();
+  }
+
+  private pruneOrphanedLakes(): void {
+    const activeKeys = new Set<string>();
+    for (const ch of this.chunks.values()) {
+      if (ch.dead || ch.lod !== 2 || !ch.lakeKeys) continue;
+      for (const k of ch.lakeKeys) activeKeys.add(k);
+    }
+    for (const [key, entry] of this.lakeMeshes.entries()) {
+      if (!activeKeys.has(key)) {
+        this.waterBodiesGroup.remove(entry.mesh);
+        entry.mesh.geometry.dispose();
+        this.lakeMeshes.delete(key);
+      }
+    }
+  }
+
+  private refreshOceanMask(): void {
+    let totalCoastal = 0;
+    let totalVectorOcean = 0;
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    const loadedChunks: OceanDataChunkInput[] = [];
+
+    for (const c of this.chunks.values()) {
+      if (c.dead || !c.H) continue;
+      loadedChunks.push({ x: c.x, y: c.y, H: c.H, demWater: c.demWater, oceanMask: c.oceanMask });
+      totalCoastal += c.demCoastalCount ?? 0;
+      totalVectorOcean += c.oceanPixelCount ?? 0;
+      const ox = (c.x - this.tx0) * this.cs;
+      const oz = (c.y - this.ty0) * this.cs;
+      if (ox < minX) minX = ox;
+      if (oz < minZ) minZ = oz;
+      if (ox + this.cs > maxX) maxX = ox + this.cs;
+      if (oz + this.cs > maxZ) maxZ = oz + this.cs;
+    }
+
+    const hasOcean = (this.hasOsmCoastline || totalCoastal >= 20 || totalVectorOcean >= 64) && minX < maxX;
+    if (!hasOcean) {
+      this.oceanMesh.visible = false;
+      this.oceanUniforms.uOceanHasMask.value = 0;
+      this.terrainUniforms.uOceanActive.value = 0;
+      return;
+    }
+
+    // Center high-res 768x768 Float32 ocean height/coast atlas around the player (~18-23m/texel),
+    // snapped to 64m texel-aligned steps so panning stays shimmer-free.
+    const HALF_OCEAN_SPAN = 8500;
+    const fMinX = Math.max(minX, Math.floor((this.player.pos.x - HALF_OCEAN_SPAN) / 64) * 64);
+    const fMaxX = Math.min(maxX, Math.ceil((this.player.pos.x + HALF_OCEAN_SPAN) / 64) * 64);
+    const fMinZ = Math.max(minZ, Math.floor((this.player.pos.z - HALF_OCEAN_SPAN) / 64) * 64);
+    const fMaxZ = Math.min(maxZ, Math.ceil((this.player.pos.z + HALF_OCEAN_SPAN) / 64) * 64);
+    const bounds: BBox2D = {
+      minX: fMinX < fMaxX - 64 ? fMinX : minX,
+      minZ: fMinZ < fMaxZ - 64 ? fMinZ : minZ,
+      maxX: fMinX < fMaxX - 64 ? fMaxX : maxX,
+      maxZ: fMinZ < fMaxZ - 64 ? fMaxZ : maxZ,
+    };
+
+    updateOceanDataTexture(this.oceanDataTex, bounds, loadedChunks, this.tx0, this.ty0, this.cs);
+
+    this.oceanUniforms.uOceanBounds.value.set(
+      bounds.minX,
+      bounds.minZ,
+      Math.max(10, bounds.maxX - bounds.minX),
+      Math.max(10, bounds.maxZ - bounds.minZ)
+    );
+    this.oceanUniforms.uOceanHasMask.value = 1;
+    this.oceanUniforms.uOceanTexSize.value = this.oceanDataTex.image.width;
+    this.terrainUniforms.uOceanActive.value = 1;
+    this.oceanMesh.visible = true;
+    this.lastOceanCenter = [this.player.pos.x, this.player.pos.z];
+  }
+
+  private sampleCoastalSmoothH(grid: Float32Array, su: number, sv: number): number {
+    const hTri = triH(grid, su, sv);
+    if (hTri >= 32 || hTri <= -32) return hTri;
+    const hBic = bicubicH(grid, su, sv);
+    const w = 1 - clamp((Math.abs(hTri) - 8) / 24, 0, 1);
+    return hTri + (hBic - hTri) * w;
   }
 
   /**
@@ -3301,7 +3933,7 @@ export class TerrainEngine {
     const atBottom = j === K - 1;
 
     if (!atLeft && !atRight && !atTop && !atBottom) {
-      return triH(self, u * 255, v * 255);
+      return this.sampleCoastalSmoothH(self, u * 255, v * 255);
     }
 
     const left = atLeft ? this.chunks.get(`${c.x - 1},${c.y}`) : undefined;
@@ -3326,29 +3958,29 @@ export class TerrainEngine {
           if (ch && ch.H2) {
             const su = ox === 0 ? 255 : 0;
             const sv = oy === 0 ? 255 : 0;
-            sum += triH(ch.H2, su, sv);
+            sum += this.sampleCoastalSmoothH(ch.H2, su, sv);
             cnt++;
           }
         }
       }
-      if (diag && !cnt) return triH(self, u * 255, v * 255);
-      return cnt > 0 ? sum / cnt : triH(self, u * 255, v * 255);
+      if (diag && !cnt) return this.sampleCoastalSmoothH(self, u * 255, v * 255);
+      return cnt > 0 ? sum / cnt : this.sampleCoastalSmoothH(self, u * 255, v * 255);
     }
 
     // Edges
     if (atLeft && left?.H2) {
-      return 0.5 * (triH(left.H2, 255, v * 255) + triH(self, 0, v * 255));
+      return 0.5 * (this.sampleCoastalSmoothH(left.H2, 255, v * 255) + this.sampleCoastalSmoothH(self, 0, v * 255));
     }
     if (atRight && right?.H2) {
-      return 0.5 * (triH(self, 255, v * 255) + triH(right.H2, 0, v * 255));
+      return 0.5 * (this.sampleCoastalSmoothH(self, 255, v * 255) + this.sampleCoastalSmoothH(right.H2, 0, v * 255));
     }
     if (atTop && up?.H2) {
-      return 0.5 * (triH(up.H2, u * 255, 255) + triH(self, u * 255, 0));
+      return 0.5 * (this.sampleCoastalSmoothH(up.H2, u * 255, 255) + this.sampleCoastalSmoothH(self, u * 255, 0));
     }
     if (atBottom && down?.H2) {
-      return 0.5 * (triH(self, u * 255, 255) + triH(down.H2, u * 255, 0));
+      return 0.5 * (this.sampleCoastalSmoothH(self, u * 255, 255) + this.sampleCoastalSmoothH(down.H2, u * 255, 0));
     }
-    return triH(self, u * 255, v * 255);
+    return this.sampleCoastalSmoothH(self, u * 255, v * 255);
   }
 
   /**
@@ -3364,8 +3996,8 @@ export class TerrainEngine {
     if (lv < 0) { cy -= 1; lv += 1; }
     else if (lv > 1) { cy += 1; lv -= 1; }
     const target = cx === c.x && cy === c.y ? c : this.chunks.get(`${cx},${cy}`);
-    if (target?.H2) return triH(target.H2, clamp(lu, 0, 1) * 255, clamp(lv, 0, 1) * 255);
-    return triH(c.H2!, clamp(u, 0, 1) * 255, clamp(v, 0, 1) * 255);
+    if (target?.H2) return this.sampleCoastalSmoothH(target.H2, clamp(lu, 0, 1) * 255, clamp(lv, 0, 1) * 255);
+    return this.sampleCoastalSmoothH(c.H2!, clamp(u, 0, 1) * 255, clamp(v, 0, 1) * 255);
   }
 
   private chunkGeo(c: ChunkData, K: number, Hm: Float32Array): THREE.BufferGeometry {
@@ -3538,13 +4170,17 @@ export class TerrainEngine {
 
   private invalidatePatchesForChunk(c: ChunkData): void {
     if (!this.cs) return;
-    const PATCH_SIZE = 320;
     const ox = (c.x - this.tx0) * this.cs;
     const oz = (c.y - this.ty0) * this.cs;
-    const pMinX = Math.floor(ox / PATCH_SIZE);
-    const pMaxX = Math.floor((ox + this.cs) / PATCH_SIZE);
-    const pMinZ = Math.floor(oz / PATCH_SIZE);
-    const pMaxZ = Math.floor((oz + this.cs) / PATCH_SIZE);
+    this.invalidatePatchesForBBox({ minX: ox, minZ: oz, maxX: ox + this.cs, maxZ: oz + this.cs }, 0);
+  }
+
+  private invalidatePatchesForBBox(bbox: BBox2D, pad = 20): void {
+    const PATCH_SIZE = 320;
+    const pMinX = Math.floor((bbox.minX - pad) / PATCH_SIZE);
+    const pMaxX = Math.floor((bbox.maxX + pad) / PATCH_SIZE);
+    const pMinZ = Math.floor((bbox.minZ - pad) / PATCH_SIZE);
+    const pMaxZ = Math.floor((bbox.maxZ + pad) / PATCH_SIZE);
 
     let marked = false;
     for (const patch of this.vegPatches.values()) {
@@ -3599,7 +4235,19 @@ export class TerrainEngine {
     const cCenter = this.chunks.get(
       `${Math.floor(patch.centerX / this.cs) + this.tx0},${Math.floor(patch.centerZ / this.cs) + this.ty0}`
     );
-    if (!cCenter || !cCenter.mask) return false;
+    if (!cCenter || !cCenter.mask || !cCenter.waterReady) return false;
+
+    // Gate patch creation until every overlapping chunk's vector water-tile fetch settles/times out
+    const cx0 = Math.floor(x0 / this.cs) + this.tx0;
+    const cx1 = Math.floor((x1 - 0.01) / this.cs) + this.tx0;
+    const cz0 = Math.floor(z0 / this.cs) + this.ty0;
+    const cz1 = Math.floor((z1 - 0.01) / this.cs) + this.ty0;
+    for (let cz = cz0; cz <= cz1; cz++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const ch = this.chunks.get(`${cx},${cz}`);
+        if (ch && !ch.dead && (!ch.mask || !ch.waterReady)) return false;
+      }
+    }
 
     this.disposePatchMeshes(patch);
 
@@ -3644,12 +4292,16 @@ export class TerrainEngine {
         if (x < x0 || x >= x1 || z < z0 || z >= z1) continue;
 
         const c = this.chunks.get(`${Math.floor(x / this.cs) + this.tx0},${Math.floor(z / this.cs) + this.ty0}`);
-        if (!c || !c.mask) continue;
+        if (!c || !c.mask || !c.waterReady) continue;
 
         const u = clamp((x - (c.x - this.tx0) * this.cs) / this.cs, 0, 0.9999);
         const v = clamp((z - (c.y - this.ty0) * this.cs) / this.cs, 0, 0.9999);
-        const biome = c.mask[((v * MASK_SIZE) | 0) * MASK_SIZE + ((u * MASK_SIZE) | 0)] as BiomeCell;
-        if (biome === BiomeCell.Excluded) continue;
+        const mIdx = ((v * MASK_SIZE) | 0) * MASK_SIZE + ((u * MASK_SIZE) | 0);
+        const biome = c.mask[mIdx] as BiomeCell;
+        if (biome === BiomeCell.Excluded || biome === BiomeCell.Water) continue;
+
+        const wBand = c.waterBandMask ? (c.waterBandMask[mIdx] as WaterBandCell) : WaterBandCell.Dry;
+        if (wBand === WaterBandCell.Water) continue;
 
         const y = this.heightAt(x, z, c);
         if (y === null) continue;
@@ -3657,8 +4309,29 @@ export class TerrainEngine {
         if (y > maxY) maxY = y;
 
         const rawY = c.H ? triH(c.H, u * 255, v * 255) : y;
+        if (c.H && isFlatPlateauAdjacentToWater(c.H, u, v, c.demWater, c.waterBandMask, TILE_RES, MASK_SIZE)) {
+          continue;
+        }
+        let waterEdgeDistM = this.evaluateWaterEdgeDistAt(x, z, rawY, c, u, v);
+        if (wBand === WaterBandCell.BankBand) {
+          waterEdgeDistM = Math.min(waterEdgeDistM, 1.0);
+        }
+        if (waterEdgeDistM <= 0) continue;
         const ny = this.estimateNormalY(x, z, y);
-        const decision = chooseVegetationAt(gx, gz, x, z, biome, y, ny, this.centerLat, true, this.centerLon, rawY);
+        const decision = chooseVegetationAt(
+          gx,
+          gz,
+          x,
+          z,
+          biome,
+          y,
+          ny,
+          this.centerLat,
+          true,
+          this.centerLon,
+          rawY,
+          waterEdgeDistM
+        );
         if (!decision || !decision.species || decision.species === 'grass') continue;
 
         const sink = decision.species === 'rock' ? 0.25 * decision.scale : 0.32 * decision.scale;
@@ -3694,17 +4367,16 @@ export class TerrainEngine {
           if (x < x0 || x >= x1 || z < z0 || z >= z1) continue;
 
           const c = this.chunks.get(`${Math.floor(x / this.cs) + this.tx0},${Math.floor(z / this.cs) + this.ty0}`);
-          if (!c || !c.mask) continue;
+          if (!c || !c.mask || !c.waterReady) continue;
 
           const u = clamp((x - (c.x - this.tx0) * this.cs) / this.cs, 0, 0.9999);
           const v = clamp((z - (c.y - this.ty0) * this.cs) / this.cs, 0, 0.9999);
-          const biome = c.mask[((v * MASK_SIZE) | 0) * MASK_SIZE + ((u * MASK_SIZE) | 0)] as BiomeCell;
-          if (biome === BiomeCell.Excluded || biome === BiomeCell.Rock) continue;
+          const mIdx = ((v * MASK_SIZE) | 0) * MASK_SIZE + ((u * MASK_SIZE) | 0);
+          const biome = c.mask[mIdx] as BiomeCell;
+          if (biome === BiomeCell.Excluded || biome === BiomeCell.Water || biome === BiomeCell.Rock) continue;
 
-          const r = hash2(gx + 777, gz + 555);
-          if (biome === BiomeCell.Forest && r > 0.45) continue;
-          if (biome === BiomeCell.Meadow && r > 0.78) continue;
-          if (biome === BiomeCell.AridScrub && r > 0.34) continue;
+          const wBand = c.waterBandMask ? (c.waterBandMask[mIdx] as WaterBandCell) : WaterBandCell.Dry;
+          if (wBand === WaterBandCell.Water) continue;
 
           const y = this.heightAt(x, z, c);
           if (y === null) continue;
@@ -3713,20 +4385,39 @@ export class TerrainEngine {
 
           const rawY = c.H ? triH(c.H, u * 255, v * 255) : y;
           if (rawY <= 0.6 && rawY > -15 && ny > 0.992) continue;
+          if (c.H && isFlatPlateauAdjacentToWater(c.H, u, v, c.demWater, c.waterBandMask, TILE_RES, MASK_SIZE)) {
+            continue;
+          }
+
+          let waterEdgeDistM = this.evaluateWaterEdgeDistAt(x, z, rawY, c, u, v);
+          if (wBand === WaterBandCell.BankBand) {
+            waterEdgeDistM = Math.min(waterEdgeDistM, 1.2);
+          }
+          if (waterEdgeDistM <= 0.15) continue;
+
+          const r = hash2(gx + 777, gz + 555);
+          const isShoreBand = waterEdgeDistM <= WATER_WIDTH_CONFIG.shorelineBandM;
+          if (!isShoreBand) {
+            if (biome === BiomeCell.Forest && r > 0.45) continue;
+            if (biome === BiomeCell.Meadow && r > 0.78) continue;
+            if (biome === BiomeCell.AridScrub && r > 0.34) continue;
+          } else if (biome === BiomeCell.AridScrub && r > 0.45) {
+            continue;
+          }
 
           if (y < minY) minY = y;
           if (y > maxY) maxY = y;
 
           const col = new THREE.Color();
           const r2 = hash2(gx + 333, gz + 999);
-          const hueBase = biome === BiomeCell.AridScrub ? 0.14 : 0.25;
+          const hueBase = biome === BiomeCell.AridScrub ? 0.14 : isShoreBand ? 0.27 : 0.25;
           col.setHSL(hueBase + (r2 - 0.5) * 0.08, 0.12 + r * 0.08, 0.92 + (r2 - 0.5) * 0.12);
 
           buckets.grass.push({
             x,
             y: y - 0.06,
             z,
-            scale: (biome === BiomeCell.AridScrub ? 0.55 : 0.75) + r2 * 0.65,
+            scale: (biome === BiomeCell.AridScrub ? 0.55 : isShoreBand ? 0.95 : 0.75) + r2 * 0.65,
             yaw: r * Math.PI * 2,
             tiltX: (r - 0.5) * 0.12,
             tiltZ: (r2 - 0.5) * 0.12,
@@ -3789,16 +4480,31 @@ export class TerrainEngine {
     this.lastVegScanPos = [px0, pz0];
 
     const PATCH_SIZE = 320;
+    const zoom = this.getZoomFactor();
+    const vegZoom = clamp(zoom, 1, 4.5);
+    const zoomed = zoom > 1.15;
+
     const RAD_TREE = 760;
-    const RAD_KEEP = RAD_TREE + PATCH_SIZE * 1.4;
     const RAD_GRASS_BUILD = 340;
     const RAD_GRASS_VIS = 240;
+    const RAD_SHRUB_VIS = 440;
+    const RAD_ROCK_VIS = 480;
+    const RAD_CACTUS_VIS = 520;
+
+    const CONE_TREE = zoomed ? Math.min(2600, RAD_TREE * vegZoom) : RAD_TREE;
+    const CONE_GRASS_BUILD = zoomed ? Math.min(960, RAD_GRASS_BUILD * vegZoom) : RAD_GRASS_BUILD;
+    const CONE_GRASS_VIS = zoomed ? Math.min(820, RAD_GRASS_VIS * vegZoom) : RAD_GRASS_VIS;
+    const CONE_SHRUB_VIS = zoomed ? Math.min(1400, RAD_SHRUB_VIS * vegZoom) : RAD_SHRUB_VIS;
+    const CONE_ROCK_VIS = zoomed ? Math.min(1600, RAD_ROCK_VIS * vegZoom) : RAD_ROCK_VIS;
+    const CONE_CACTUS_VIS = zoomed ? Math.min(1800, RAD_CACTUS_VIS * vegZoom) : RAD_CACTUS_VIS;
+
+    const RAD_KEEP = CONE_TREE + PATCH_SIZE * 1.4;
 
     const ppx = Math.floor(px0 / PATCH_SIZE);
     const ppz = Math.floor(pz0 / PATCH_SIZE);
-    const pRad = Math.ceil(RAD_TREE / PATCH_SIZE);
+    const pRad = Math.ceil(CONE_TREE / PATCH_SIZE);
 
-    const needed: Array<{ key: string; d2: number; wantGrass: boolean }> = [];
+    const needed: Array<{ key: string; score: number; wantGrass: boolean }> = [];
     for (let dz = -pRad; dz <= pRad; dz++) {
       for (let dx = -pRad; dx <= pRad; dx++) {
         const px = ppx + dx;
@@ -3806,7 +4512,23 @@ export class TerrainEngine {
         const cx = (px + 0.5) * PATCH_SIZE;
         const cz = (pz + 0.5) * PATCH_SIZE;
         const d2 = (cx - px0) ** 2 + (cz - pz0) ** 2;
-        if (d2 > (RAD_TREE + PATCH_SIZE * 0.72) ** 2) continue;
+        if (d2 > (CONE_TREE + PATCH_SIZE * 0.72) ** 2) continue;
+
+        const cone = zoomed
+          ? horizontalViewConeMetrics(
+              px0,
+              pz0,
+              this.player.yaw,
+              this.cameraFov,
+              this.camera.aspect,
+              cx,
+              cz,
+              PATCH_SIZE * 0.75
+            )
+          : { inCone: false, dist: Math.sqrt(d2), alignPenalty: 0 };
+
+        const effTreeRad = cone.inCone ? CONE_TREE : RAD_TREE;
+        if (d2 > (effTreeRad + PATCH_SIZE * 0.72) ** 2) continue;
 
         const key = `${px},${pz}`;
         let patch = this.vegPatches.get(key);
@@ -3815,29 +4537,38 @@ export class TerrainEngine {
           this.vegPatches.set(key, patch);
         }
 
-        const wantGrass = d2 <= RAD_GRASS_BUILD ** 2;
-        const nearGrass = d2 <= RAD_GRASS_VIS ** 2;
+        const effGrassBuild = cone.inCone ? CONE_GRASS_BUILD : RAD_GRASS_BUILD;
+        const effGrassVis = cone.inCone ? CONE_GRASS_VIS : RAD_GRASS_VIS;
+        const effShrubVis = cone.inCone ? CONE_SHRUB_VIS : RAD_SHRUB_VIS;
+        const effRockVis = cone.inCone ? CONE_ROCK_VIS : RAD_ROCK_VIS;
+        const effCactusVis = cone.inCone ? CONE_CACTUS_VIS : RAD_CACTUS_VIS;
+
+        const wantGrass = d2 <= effGrassBuild ** 2;
+        const nearGrass = d2 <= effGrassVis ** 2;
 
         for (const sp of Object.keys(patch.meshes) as VegetationSpecies[]) {
           const entry = patch.meshes[sp];
           if (!entry) continue;
           if (sp === 'grass') entry.mesh.visible = nearGrass;
-          else if (sp === 'shrub') entry.mesh.visible = d2 <= 440 ** 2;
-          else if (sp === 'rock') entry.mesh.visible = d2 <= 480 ** 2;
-          else if (sp === 'cactus') entry.mesh.visible = d2 <= 520 ** 2;
+          else if (sp === 'shrub') entry.mesh.visible = d2 <= effShrubVis ** 2;
+          else if (sp === 'rock') entry.mesh.visible = d2 <= effRockVis ** 2;
+          else if (sp === 'cactus') entry.mesh.visible = d2 <= effCactusVis ** 2;
+          else entry.mesh.visible = d2 <= (effTreeRad + PATCH_SIZE * 0.72) ** 2;
         }
 
         if (!patch.built || (wantGrass && !patch.hasGrass)) {
-          needed.push({ key, d2, wantGrass });
+          const score = cone.inCone ? d2 * (0.25 + cone.alignPenalty * 2.5) : d2 * 2.2;
+          needed.push({ key, score, wantGrass });
         }
       }
     }
 
     let builtCount = 0;
+    const maxPerFrame = zoom > 1.25 ? 4 : 2;
     if (needed.length) {
-      needed.sort((a, b) => a.d2 - b.d2);
+      needed.sort((a, b) => a.score - b.score);
       for (const item of needed) {
-        if (builtCount >= 2) break;
+        if (builtCount >= maxPerFrame) break;
         const patch = this.vegPatches.get(item.key);
         if (!patch) continue;
         if (this.buildVegPatch(patch, item.wantGrass)) {
@@ -3874,8 +4605,31 @@ export class TerrainEngine {
   private wantLod(c: ChunkData): number {
     const p = this.pChunk();
     const d = Math.max(Math.abs(c.x - p[0]), Math.abs(c.y - p[1]));
-    if (d <= 1 || (c.lod === 2 && d <= 2)) return 2;
-    return d <= 3 || (c.lod === 1 && d <= 4) ? 1 : 0;
+    let effD = d;
+    const zoom = this.getZoomFactor();
+    if (zoom > 1.15 && d > 1) {
+      const cx = (c.x + 0.5 - this.tx0) * this.cs;
+      const cz = (c.y + 0.5 - this.ty0) * this.cs;
+      if (
+        isPointInHorizontalViewCone(
+          this.player.pos.x,
+          this.player.pos.z,
+          this.player.yaw,
+          this.cameraFov,
+          this.camera.aspect,
+          cx,
+          cz,
+          this.cs * 0.78
+        )
+      ) {
+        effD = d / Math.min(zoom, 4.5);
+      }
+    }
+    let desired = 0;
+    if (effD <= 1 || (c.lod === 2 && effD <= 2)) desired = 2;
+    else if (effD <= 3 || (c.lod === 1 && effD <= 4)) desired = 1;
+    // Keep already-streamed higher detail inside active drawDist when zooming back out
+    return c.lod > desired && d <= this.drawDist ? c.lod : desired;
   }
 
   private killObj(o: THREE.Object3D | null | undefined): void {
@@ -3884,19 +4638,28 @@ export class TerrainEngine {
     const mesh = o as THREE.Mesh;
     if (mesh.geometry) mesh.geometry.dispose();
     if (mesh.material) {
-      const mat = mesh.material as THREE.MeshLambertMaterial;
-      if (mat.map) mat.map.dispose();
-      mat.dispose();
+      const mat = mesh.material as THREE.Material;
+      if (mat !== this.sharedWaterMat && mat !== this.oceanMat) {
+        const lMat = mat as THREE.MeshLambertMaterial;
+        if (lMat.map) lMat.map.dispose();
+        mat.dispose();
+      }
     }
   }
 
   private disposeChunk(c: ChunkData): void {
     c.dead = true;
     this.killObj(c.mesh);
+    if (c.maskTex) {
+      c.maskTex.dispose();
+      c.maskTex = null;
+    }
     this.killObj(c.roads);
     this.killObj(c.water);
     this.killObj(c.bld);
+    this.releaseChunkLakes(c);
     this.chunks.delete(`${c.x},${c.y}`);
+    this.oceanMaskDirty = true;
   }
 
   private async getElev(c: ChunkData): Promise<Float32Array> {
@@ -3935,28 +4698,49 @@ export class TerrainEngine {
     cx.fillStyle = '#3d4a32';
     cx.fillRect(0, 0, S, S);
 
-    await Promise.all(
-      Array.from({ length: IS * IS }, (_, k) => {
-        const a = k % IS;
-        const b = (k / IS) | 0;
-        return this.fetchImage(
-          `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${iz}/${c.y * IS + b}/${c.x * IS + a}`
-        ).then((im) => {
-          if (im) cx.drawImage(im, a * TILE_RES, b * TILE_RES);
-        });
-      })
-    );
+    // Fetch satellite imagery AND OpenFreeMap z14 vector water tiles in parallel
+    const vecWaterMask = new Uint8Array(MASK_SIZE * MASK_SIZE);
+    const [_, vecWaterRes] = await Promise.all([
+      Promise.all(
+        Array.from({ length: IS * IS }, (_, k) => {
+          const a = k % IS;
+          const b = (k / IS) | 0;
+          return this.fetchImage(
+            `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${iz}/${c.y * IS + b}/${c.x * IS + a}`
+          ).then((im) => {
+            if (im) cx.drawImage(im, a * TILE_RES, b * TILE_RES);
+          });
+        })
+      ),
+      fetchAndRasterizeChunkVectorWater(c.x, c.y, this.cs, vecWaterMask, MASK_SIZE).catch(() => null),
+    ]);
 
     if (c.dead || g !== this.gen) return;
 
-    let mask: Uint8Array | null = null;
-    if (lod === 2) {
-      const mc = document.createElement('canvas');
-      mc.width = mc.height = MASK_SIZE;
-      const mx = mc.getContext('2d')!;
-      mx.drawImage(cv, 0, 0, MASK_SIZE, MASK_SIZE);
-      const d = mx.getImageData(0, 0, MASK_SIZE, MASK_SIZE).data;
-      mask = computeBiomeMaskFromImageData(d, MASK_SIZE);
+    // Compute vegetation biome mask for EVERY LOD and overlay vector water polygons/waterways
+    const mc = document.createElement('canvas');
+    mc.width = mc.height = MASK_SIZE;
+    const mx = mc.getContext('2d')!;
+    mx.drawImage(cv, 0, 0, MASK_SIZE, MASK_SIZE);
+    const d = mx.getImageData(0, 0, MASK_SIZE, MASK_SIZE).data;
+    const mask = computeBiomeMaskFromImageData(d, MASK_SIZE);
+
+    if (vecWaterRes && vecWaterRes.waterPixelCount > 0) {
+      for (let k = 0; k < MASK_SIZE * MASK_SIZE; k++) {
+        if (vecWaterMask[k] === BiomeCell.Water) {
+          mask[k] = BiomeCell.Water;
+        }
+      }
+    }
+    let vecOceanUpdated = false;
+    if (vecWaterRes && vecWaterRes.oceanPixelCount > 0) {
+      c.oceanMask = vecWaterRes.oceanMask;
+      c.oceanPixelCount = vecWaterRes.oceanPixelCount;
+      this.carveCoastalSeabedOnChunk(c);
+      this.oceanMaskDirty = true;
+      vecOceanUpdated = true;
+    } else if (!c.oceanMask) {
+      c.oceanPixelCount = 0;
     }
 
     const tex = new THREE.CanvasTexture(cv);
@@ -3965,22 +4749,30 @@ export class TerrainEngine {
     const K = [33, 65, 193][lod];
     const Hm = new Float32Array(K * K);
     this.killObj(c.mesh);
+    if (c.maskTex) {
+      c.maskTex.dispose();
+      c.maskTex = null;
+    }
+    c.mask = mask;
+    this.stampWaterOnChunkMask(c);
+    c.waterReady = true;
+    c.maskTex = this.createMaskTexture(c.mask);
     const prevLod = c.lod;
     c.lod = lod;
-    c.mesh = new THREE.Mesh(this.chunkGeo(c, K, Hm), this.terrainMaterial(tex));
+    c.mesh = new THREE.Mesh(this.chunkGeo(c, K, Hm), this.terrainMaterial(tex, c.maskTex));
     c.mesh.castShadow = true;
     c.mesh.receiveShadow = true;
     c.Hm = Hm;
     c.K = K;
     this.world.add(c.mesh);
-    c.mask = mask;
-    if (lod === 2) {
-      this.invalidatePatchesForChunk(c);
-    }
+    this.invalidatePatchesForChunk(c);
 
-    // Re-stitch already-meshed neighbors whenever new DEM data arrives or LOD changes so borders & T-junctions stay watertight
-    if (newlyElevated || prevLod !== lod) {
-      if (newlyElevated) this.updateTerrainBoundsFromChunks();
+    // Re-stitch already-meshed neighbors whenever new DEM data, ocean carving, or LOD changes so borders stay watertight
+    if (newlyElevated || vecOceanUpdated || prevLod !== lod) {
+      if (newlyElevated || vecOceanUpdated) {
+        this.updateTerrainBoundsFromChunks();
+        this.oceanMaskDirty = true;
+      }
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
           if (dx === 0 && dy === 0) continue;
@@ -4003,6 +4795,7 @@ export class TerrainEngine {
       this.killObj(c.water);
       this.killObj(c.bld);
       c.roads = c.water = c.bld = null;
+      this.releaseChunkLakes(c);
       c.osm = 0;
     }
   }
@@ -4014,11 +4807,31 @@ export class TerrainEngine {
     this.pump();
   }
 
+  private chunkStreamPriority(ch: ChunkData, p: [number, number], zoomed: boolean): number {
+    const d = Math.max(Math.abs(ch.x - p[0]), Math.abs(ch.y - p[1]));
+    if (!zoomed) return d;
+    const cx = (ch.x + 0.5 - this.tx0) * this.cs;
+    const cz = (ch.y + 0.5 - this.ty0) * this.cs;
+    const m = horizontalViewConeMetrics(
+      this.player.pos.x,
+      this.player.pos.z,
+      this.player.yaw,
+      this.cameraFov,
+      this.camera.aspect,
+      cx,
+      cz,
+      this.cs * 0.78
+    );
+    return m.inCone ? d * (0.3 + m.alignPenalty * 2.5) : d * 2.0 + 3.0;
+  }
+
   private pump(): void {
-    while (this.activeDownloads < 2 && this.queue.length) {
+    const zoom = this.getZoomFactor();
+    const maxConcurrent = zoom > 1.25 ? 3 : 2;
+    while (this.activeDownloads < maxConcurrent && this.queue.length) {
       const p = this.pChunk();
-      const dist = (ch: ChunkData) => Math.max(Math.abs(ch.x - p[0]), Math.abs(ch.y - p[1]));
-      this.queue.sort((a, b) => dist(a) - dist(b));
+      const zoomed = zoom > 1.25;
+      this.queue.sort((a, b) => this.chunkStreamPriority(a, p, zoomed) - this.chunkStreamPriority(b, p, zoomed));
       const c = this.queue.shift()!;
       if (c.dead) continue;
       this.activeDownloads++;
@@ -4047,7 +4860,7 @@ export class TerrainEngine {
         const key = `${x},${y}`;
         let c = this.chunks.get(key);
         if (!c) {
-          c = { x, y, lod: -1, H: null };
+          c = { x, y, lod: -1, H: null, waterReady: false };
           this.chunks.set(key, c);
         }
         if (c.lod !== this.wantLod(c)) this.enqueue(c);
@@ -4059,6 +4872,11 @@ export class TerrainEngine {
     if (this.osmBusy) return;
     this.osmBusy = true;
     while (this.osmQ.length && !this.disposed) {
+      const p = this.pChunk();
+      const zoomed = this.getZoomFactor() > 1.25;
+      if (this.osmQ.length > 1) {
+        this.osmQ.sort((a, b) => this.chunkStreamPriority(a, p, zoomed) - this.chunkStreamPriority(b, p, zoomed));
+      }
       const c = this.osmQ.shift()!;
       if (c.dead || c.lod !== 2) {
         c.osm = 0;
@@ -4082,8 +4900,9 @@ export class TerrainEngine {
 
   private async osmChunk(c: ChunkData): Promise<void> {
     const bb = [tileLat(c.y + 1), tileLon(c.x), tileLat(c.y), tileLon(c.x + 1)].join(',');
-    const q = `[out:json][timeout:60];(way["highway"~"^(${Object.keys(ROAD_WIDTHS).join('|')})$"](${bb});way["waterway"~"^(river|stream|canal|riverbank)$"](${bb});way["natural"="water"](${bb});way["landuse"~"^(reservoir|basin)$"](${bb});way["building"](${bb}););out geom;`;
-    let js: { elements: Array<{ id: number; type: string; tags?: Record<string, string>; geometry?: Array<{ lat: number; lon: number }> }> } | null = null;
+    const waterwayKeys = Object.keys(WATER_WIDTH_CONFIG.defaults).join('|');
+    const q = `[out:json][timeout:60];(way["highway"~"^(${Object.keys(ROAD_WIDTHS).join('|')})$"](${bb});way["waterway"~"^(${waterwayKeys})$"](${bb});way["natural"~"^(water|coastline)$"](${bb});way["landuse"~"^(reservoir|basin)$"](${bb});relation["natural"="water"](${bb});relation["waterway"="riverbank"](${bb});relation["landuse"~"^(reservoir|basin)$"](${bb});way["building"](${bb}););out geom;`;
+    let js: { elements: OsmElementLike[] } | null = null;
     for (const url of ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter']) {
       try {
         const r = await fetch(url, {
@@ -4102,14 +4921,114 @@ export class TerrainEngine {
     if (!js) throw new Error('overpass');
     if (c.dead || c.lod !== 2) return;
 
-    if (this.canyonCarve > 0 && !c.carved) {
-      const rv = js.elements.filter((e) => e.type === 'way' && e.geometry && e.tags && WATER_WIDTHS[e.tags.waterway]) as Array<{
-        tags: Record<string, string>;
-        geometry: Array<{ lat: number; lon: number }>;
-      }>;
-      if (rv.length) {
-        this.carveChunk(c, rv, this.canyonCarve);
-        this.regeo(c);
+    const ox = (c.x - this.tx0) * this.cs;
+    const oz = (c.y - this.ty0) * this.cs;
+    const origin = { tx0: this.tx0, ty0: this.ty0, cs: this.cs };
+    const projectLL = (lat: number, lon: number): [number, number] => toXZ(lat, lon, origin);
+    const sampleUncarved = (x: number, z: number) => this.sampleUncarvedHeight(x, z, c) ?? 0;
+
+    const chunkWaterPolys: WaterPolygon[] = [];
+    const chunkWaterways: WaterwayFeature[] = [];
+    const chunkLakeKeys: string[] = [];
+
+    for (const el of js.elements) {
+      const t = el.tags || {};
+      if (t.natural === 'coastline') {
+        if (!this.hasOsmCoastline) {
+          this.hasOsmCoastline = true;
+          this.oceanMaskDirty = true;
+        }
+        continue;
+      }
+
+      const polys = buildWaterPolygonsFromOsmElement(el, projectLL);
+      if (polys.length) {
+        for (const rawPoly of polys) {
+          const existing = this.osmWaterPolygons.get(rawPoly.osmKey);
+          const poly = existing ?? rawPoly;
+          if (poly.waterLevel === null) {
+            poly.waterLevel = computeFlatLakeElevation(poly, (px, pz) => this.sampleUncarvedHeight(px, pz, c));
+          }
+          if (!existing) {
+            this.osmWaterPolygons.set(poly.osmKey, poly);
+          }
+          chunkWaterPolys.push(poly);
+        }
+        continue;
+      }
+
+      if (
+        el.type === 'way' &&
+        el.geometry &&
+        el.geometry.length >= 2 &&
+        t.waterway &&
+        WATER_WIDTH_CONFIG.defaults[t.waterway] !== undefined &&
+        t.waterway !== 'riverbank'
+      ) {
+        const wKey = `way:${el.id}`;
+        const pts = el.geometry.map((g) => projectLL(g.lat, g.lon));
+        const widthM = resolveWaterwayWidth(t, WATER_WIDTH_CONFIG);
+        const exclHalfW = getWaterwayExclusionHalfWidth(widthM, t.waterway, WATER_WIDTH_CONFIG);
+        const samples = buildWaterwaySamples(pts, widthM, sampleUncarved, 10);
+        const ww: WaterwayFeature = {
+          osmKey: wKey,
+          waterwayType: t.waterway,
+          channelWidthM: widthM,
+          exclusionHalfWidthM: exclHalfW,
+          points: pts,
+          bbox: {
+            minX: Math.min(...pts.map((p) => p[0])),
+            minZ: Math.min(...pts.map((p) => p[1])),
+            maxX: Math.max(...pts.map((p) => p[0])),
+            maxZ: Math.max(...pts.map((p) => p[1])),
+          },
+          samples,
+        };
+        this.osmWaterways.set(wKey, ww);
+        chunkWaterways.push(ww);
+      }
+    }
+
+    // Stamp water exclusions across this chunk AND any neighboring loaded chunks overlapped by large lakes/rivers
+    let waterMasked = chunkWaterPolys.length > 0 || chunkWaterways.length > 0;
+    for (const poly of chunkWaterPolys) {
+      this.invalidatePatchesForBBox(poly.bbox, 16);
+      if (poly.waterLevel !== null) {
+        this.upsertLakeMesh(poly, poly.waterLevel);
+        chunkLakeKeys.push(poly.osmKey);
+      }
+    }
+    for (const ww of chunkWaterways) {
+      this.invalidatePatchesForBBox(ww.bbox, ww.exclusionHalfWidthM + 12);
+    }
+    c.lakeKeys = chunkLakeKeys;
+
+    if (waterMasked) {
+      for (const loaded of this.chunks.values()) {
+        if (loaded.dead) continue;
+        const lBox = this.chunkBBox(loaded);
+        const overlapsNewWater =
+          chunkWaterPolys.some((p) => bboxOverlaps(p.bbox, lBox, 8)) ||
+          chunkWaterways.some((w) => bboxOverlaps(w.bbox, lBox, w.exclusionHalfWidthM + 8));
+        if (overlapsNewWater) {
+          this.stampWaterOnChunkMask(loaded);
+        }
+      }
+    }
+
+    // Carve smooth riverbeds & flatten lake basins cleanly into chunk elevation H2
+    if ((chunkWaterways.length || chunkWaterPolys.length) && c.H && c.B) {
+      if (c.carved) {
+        const fresh = applyReliefBoost(c.H, this.reliefBoost, TILE_RES);
+        c.B = fresh.B;
+        c.H2 = fresh.H2;
+        this.carveCoastalSeabedOnChunk(c);
+        c.carved = false;
+      }
+      if (c.H2 && carveWaterIntoElevationGrid(c.H, c.H2, c.B, ox, oz, this.cs, chunkWaterways, chunkWaterPolys, this.canyonCarve, TILE_RES)) {
+        this.carveCoastalSeabedOnChunk(c);
+        c.carved = true;
+        this.regeo(c, false);
         for (let dy = -1; dy <= 1; dy++) {
           for (let dx = -1; dx <= 1; dx++) {
             if (dx === 0 && dy === 0) continue;
@@ -4122,17 +5041,18 @@ export class TerrainEngine {
       }
     }
 
-    const ox = (c.x - this.tx0) * this.cs;
-    const oz = (c.y - this.ty0) * this.cs;
-    const origin = { tx0: this.tx0, ty0: this.ty0, cs: this.cs };
     const rp: number[] = [];
     const rc: number[] = [];
-    const wp: number[] = [];
-    const wc: number[] = [];
+    const waterBuf: WaterMeshBuffers = { positions: [], colors: [], flows: [], waterInfo: [] };
     const bp: number[] = [];
     const bcol: number[] = [];
-    let waterMasked = false;
     const hA = (x: number, z: number) => this.heightAt(x, z, c) ?? 0;
+
+    for (const ww of chunkWaterways) {
+      if (ww.samples && ww.samples.length >= 2) {
+        appendRiverRibbonToBuffers(ww.samples, ww.channelWidthM, waterBuf);
+      }
+    }
 
     const excludePoly = (pts: Array<[number, number]>, widthM: number) => {
       if (!c.mask) return;
@@ -4197,14 +5117,7 @@ export class TerrainEngine {
       const t = el.tags || {};
       const pts = el.geometry.map((g) => toXZ(g.lat, g.lon, origin));
 
-      if (t.natural === 'water' || t.waterway === 'riverbank' || t.landuse === 'reservoir' || t.landuse === 'basin') {
-        if (c.mask && pts.length >= 3) {
-          const uvPts = pts.map(([x, z]) => [(x - ox) / this.cs, (z - oz) / this.cs] as [number, number]);
-          excludePolygonOnMask(c.mask, uvPts, MASK_SIZE);
-          excludePoly(pts, 12);
-          waterMasked = true;
-        }
-      } else if (t.building) {
+      if (t.building) {
         if (pts.length < 4) continue;
         const poly = pts.slice(0, -1);
         const cxm = poly.reduce((s, p) => s + p[0], 0) / poly.length;
@@ -4235,9 +5148,6 @@ export class TerrainEngine {
         }
       } else if (t.highway && ROAD_WIDTHS[t.highway]) {
         ribbon(pts, ROAD_WIDTHS[t.highway], 0.6, new THREE.Color(t.highway === 'track' ? 0x6b5a45 : 0x33353a), rp, rc);
-      } else if (t.waterway && WATER_WIDTHS[t.waterway]) {
-        ribbon(pts, WATER_WIDTHS[t.waterway], 0.4, new THREE.Color(0x3a6ea5), wp, wc);
-        waterMasked = true;
       }
     }
 
@@ -4254,7 +5164,16 @@ export class TerrainEngine {
     };
 
     if (rp.length) c.roads = mk(rp, rc, false);
-    if (wp.length) c.water = mk(wp, wc, false, this.waterMaterial());
+    if (waterBuf.positions.length) {
+      this.killObj(c.water);
+      const wg = buildWaterBufferGeometry(waterBuf);
+      const wm = new THREE.Mesh(wg, this.sharedWaterMat);
+      wm.castShadow = false;
+      wm.receiveShadow = true;
+      wm.renderOrder = 1;
+      this.world.add(wm);
+      c.water = wm;
+    }
     if (bp.length) c.bld = mk(bp, bcol, true);
     if (rp.length || bp.length || c.carved || waterMasked) {
       this.invalidatePatchesForChunk(c);
@@ -4271,6 +5190,19 @@ export class TerrainEngine {
     for (const c of [...this.chunks.values()]) this.disposeChunk(c);
     this.queue.length = 0;
     this.osmQ.length = 0;
+    this.osmWaterPolygons.clear();
+    this.osmWaterways.clear();
+    for (const entry of this.lakeMeshes.values()) {
+      this.waterBodiesGroup.remove(entry.mesh);
+      entry.mesh.geometry.dispose();
+    }
+    this.lakeMeshes.clear();
+    this.hasOsmCoastline = false;
+    this.oceanMesh.visible = false;
+    this.oceanUniforms.uOceanHasMask.value = 0;
+    this.terrainUniforms.uOceanActive.value = 0;
+    this.oceanMaskDirty = false;
+    this.lastOceanCenter = [1e9, 1e9];
     this.hasTerrainBounds = false;
     this.clearVegetationPatches();
     this.centerLat = lat;
@@ -4289,7 +5221,7 @@ export class TerrainEngine {
     this.ty0 = Math.floor(fy);
     this.cs = cs;
 
-    const c0: ChunkData = { x: this.tx0, y: this.ty0, lod: -1, H: null };
+    const c0: ChunkData = { x: this.tx0, y: this.ty0, lod: -1, H: null, waterReady: false };
     this.chunks.set(`${this.tx0},${this.ty0}`, c0);
     const g = this.gen;
     c0.H = await this.getElev(c0);
@@ -4315,6 +5247,8 @@ export class TerrainEngine {
       this.player.yaw = Math.atan2(-gx, -gz);
     }
     this.player.pitch = -0.08;
+    this.setCameraFov(DEFAULT_FOV_DEG);
+    this.lastFovScanZoom = 1;
     this.applyAtmosphere();
 
     this.ready = true;
@@ -4426,13 +5360,41 @@ export class TerrainEngine {
       }
 
       const pk = this.pChunk().join(',');
-      if (pk !== this.lastPK || now - this.lastChunkUpd > 3000) {
+      const zoom = this.getZoomFactor();
+      const zoomedTurned =
+        zoom > 1.25 &&
+        (Math.abs(this.player.yaw - this.lastZoomScanYaw) > 0.04 ||
+          Math.abs(this.player.pitch - this.lastZoomScanPitch) > 0.06);
+      if (zoomedTurned) {
+        this.lastZoomScanYaw = this.player.yaw;
+        this.lastZoomScanPitch = this.player.pitch;
+        this.vegScanPending = true;
+      }
+      const chunkPollMs = zoom > 1.25 ? 250 : 3000;
+      if (pk !== this.lastPK || zoomedTurned || now - this.lastChunkUpd > chunkPollMs) {
         this.lastPK = pk;
         this.lastChunkUpd = now;
         this.updateChunks();
       }
 
       this.updateVegetationPatches();
+      if (
+        this.oceanMesh.visible &&
+        Math.hypot(this.player.pos.x - this.lastOceanCenter[0], this.player.pos.z - this.lastOceanCenter[1]) > 1400
+      ) {
+        this.oceanMaskDirty = true;
+      }
+      if (this.oceanMaskDirty) {
+        this.oceanMaskDirty = false;
+        this.refreshOceanMask();
+      }
+      if (this.oceanMesh.visible) {
+        this.oceanMesh.position.set(
+          Math.round(this.player.pos.x / 24) * 24,
+          0,
+          Math.round(this.player.pos.z / 24) * 24
+        );
+      }
 
       this.camera.position.copy(this.player.pos);
       this.camera.rotation.set(this.player.pitch, this.player.yaw, 0);
@@ -4569,6 +5531,8 @@ export class TerrainEngine {
       status: this.statusText,
       ready: this.ready,
       pointerLocked: this.pointerLocked,
+      maskDebug: this.maskDebug,
+      fovDeg: this.cameraFov,
     });
   }
 
@@ -4578,6 +5542,16 @@ export class TerrainEngine {
     clearTimeout(this.animId);
     this.unbindEvents();
     for (const c of [...this.chunks.values()]) this.disposeChunk(c);
+    for (const entry of this.lakeMeshes.values()) {
+      this.waterBodiesGroup.remove(entry.mesh);
+      entry.mesh.geometry.dispose();
+    }
+    this.lakeMeshes.clear();
+    this.sharedWaterMat.dispose();
+    this.waterNormalTex.dispose();
+    this.oceanMesh.geometry.dispose();
+    this.oceanMat.dispose();
+    this.oceanDataTex.dispose();
     this.clearVegetationPatches();
     for (const g of Object.values(this.vegGeos)) g.dispose();
     for (const m of Object.values(this.vegMats)) {
@@ -4586,9 +5560,11 @@ export class TerrainEngine {
     }
     this.vegTextures.forEach((t) => t.dispose());
     this.noiseTex.dispose();
+    this.dummyMaskTex.dispose();
     this.cloudShapeTex.dispose();
     this.cloudDetailTex.dispose();
     this.cloudWeatherTex.dispose();
+    this.cloudBlueNoiseTex.dispose();
     this.sceneRT.depthTexture?.dispose();
     this.sceneRT.dispose();
     this.cloudRT.dispose();

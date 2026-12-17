@@ -3,12 +3,13 @@ import { clamp, fbm2, hash2 } from './math';
 export const MASK_SIZE = 512;
 
 export const enum BiomeCell {
-  Excluded = 0,  // Water, roads, buildings, snow/ice, urban
+  Excluded = 0,  // Roads, buildings, snow/ice, urban, non-water exclusions
   Meadow = 1,    // Grassland, pasture, open clearing -> grass tufts + rare shrubs/trees
   Shrub = 2,     // Heath, scrubland, chaparral, forest edge
   Forest = 3,    // Dense canopy -> conifer, broadleaf, birch, palm, cypress
   Rock = 4,      // Neutral gray rocky slope, scree, boulder field
   AridScrub = 5, // Warm desert, red-rock mesa, dry steppe, canyonland
+  Water = 6,     // Open sea, lakes, rivers, waterways (excluded for vegetation)
 }
 
 export type VegetationSpecies =
@@ -105,14 +106,17 @@ export function computeBiomeMaskFromImageData(
   rgba: Uint8ClampedArray,
   size: number = MASK_SIZE
 ): Uint8Array {
-  const mask = new Uint8Array(size * size);
-  const lum = new Float32Array(size * size);
+  const n = size * size;
+  const mask = new Uint8Array(n);
+  const lum = new Float32Array(n);
+  const chromaArr = new Float32Array(n);
 
-  for (let k = 0; k < size * size; k++) {
+  for (let k = 0; k < n; k++) {
     const r = rgba[k * 4];
     const g = rgba[k * 4 + 1];
     const b = rgba[k * 4 + 2];
     lum[k] = 0.299 * r + 0.587 * g + 0.114 * b;
+    chromaArr[k] = Math.max(r, g, b) - Math.min(r, g, b);
   }
 
   for (let y = 0; y < size; y++) {
@@ -122,10 +126,13 @@ export function computeBiomeMaskFromImageData(
       const g = rgba[k * 4 + 1];
       const b = rgba[k * 4 + 2];
       const l = lum[k];
+      const chroma = chromaArr[k];
 
-      // Local texture contrast over 3x3 neighborhood
+      // Local texture contrast & chroma variance over 3x3 neighborhood
       let minL = l;
       let maxL = l;
+      let minC = chroma;
+      let maxC = chroma;
       let flatCount = 0;
       const y0 = Math.max(0, y - 1);
       const y1 = Math.min(size - 1, y + 1);
@@ -133,25 +140,37 @@ export function computeBiomeMaskFromImageData(
       const x1 = Math.min(size - 1, x + 1);
       for (let ny = y0; ny <= y1; ny++) {
         for (let nx = x0; nx <= x1; nx++) {
-          const nl = lum[ny * size + nx];
+          const nk = ny * size + nx;
+          const nl = lum[nk];
+          const nc = chromaArr[nk];
           if (nl < minL) minL = nl;
           if (nl > maxL) maxL = nl;
+          if (nc < minC) minC = nc;
+          if (nc > maxC) maxC = nc;
           if (Math.abs(nl - l) <= 6) flatCount++;
         }
       }
       const contrast = maxL - minL;
+      const chromaContrast = maxC - minC;
       const greenExcess = g - Math.max(r, b);
-      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
       const isLocallyFlat = contrast <= 7 || flatCount >= 5;
+      const isLowTextureSmooth =
+        (contrast <= 7 && chromaContrast <= 6 && flatCount >= 5) ||
+        (contrast <= 5 && flatCount >= 6);
 
-      // 1. Water exclusion: blue/teal ocean & lakes, dark shaded water, AND smooth murky/silty estuary water
-      const isBlueWater = b > r + 4 && b >= g - 6 && greenExcess < 6;
+      // 1. Water & smooth surface exclusion (vector tiles are primary; color is fallback only):
+      //    catches blue ocean, teal/cyan lakes e.g. RGB(60,120,110), dark algal lakes e.g. RGB(45,62,48),
+      //    and murky flat estuary water without letting smooth green/teal water become Meadow/Forest.
+      const isBlueOrTealWater =
+        b > r + 4 &&
+        (b >= g - 12 || (isLocallyFlat && g >= r + 6 && b >= r + 14));
       const isDarkWater = l < 42 && (contrast < 8 || flatCount >= 5) && greenExcess < 5;
-      const isMurkyFlatWater =
+      const isSmoothWater =
         (isLocallyFlat && chroma <= 26 && l < 115 && greenExcess < 4) ||
-        (isLocallyFlat && chroma <= 18 && l < 135 && greenExcess < 5) ||
-        ((contrast <= 5 || flatCount >= 6) && l < 115 && greenExcess < 8);
-      if (isBlueWater || isDarkWater || isMurkyFlatWater) {
+        (isLocallyFlat && chroma <= 20 && l < 135 && greenExcess < 6) ||
+        (isLowTextureSmooth && (b >= r - 2 || (l < 88 && r - b < 12 && greenExcess < 22)));
+
+      if (isBlueOrTealWater || isDarkWater || isSmoothWater) {
         mask[k] = BiomeCell.Excluded;
         continue;
       }
@@ -162,17 +181,32 @@ export function computeBiomeMaskFromImageData(
         continue;
       }
 
-      // 3. Textured forest canopy vs open meadow vs warm desert/mesa vs exposed neutral rock
-      const isTexturedCanopy = flatCount <= 4 && contrast >= 7;
+      // 3. Textured forest canopy vs sunlit meadow vs warm desert/mesa vs exposed neutral rock
+      const isTexturedCanopy = flatCount <= 5 && contrast >= 7;
       const trueGreen =
+        isTexturedCanopy &&
         greenExcess >= 5 &&
         l >= 18 &&
-        ((l <= 95 && (contrast >= 6 || greenExcess >= 11)) || (l <= 135 && isTexturedCanopy));
-      const texturedOlive = g >= r && g > b + 4 && l >= 20 && l <= 125 && contrast >= 9 && (l <= 95 || flatCount <= 4);
+        l <= 135 &&
+        r + 6 >= b;
+      const texturedOlive =
+        g >= r &&
+        g > b + 4 &&
+        l >= 20 &&
+        l <= 125 &&
+        contrast >= 9 &&
+        (l <= 95 || flatCount <= 4);
 
       if (trueGreen || texturedOlive) {
         mask[k] = BiomeCell.Forest;
-      } else if (g > b + 5 && g >= r * 0.90 && l >= 55 && l < 175 && (greenExcess >= 2 || contrast >= 6)) {
+      } else if (
+        g > b + 12 &&
+        r + 4 >= b &&
+        g >= r * 0.90 &&
+        l >= 55 &&
+        l < 175 &&
+        (!isLowTextureSmooth || greenExcess >= 16)
+      ) {
         mask[k] = contrast > 14 && flatCount <= 4 ? BiomeCell.Shrub : BiomeCell.Meadow;
       } else if (r > g && g >= b + 2 && r - b >= 14 && l >= 62 && l <= 212 && contrast <= 30) {
         // Warm tan / ochre / terracotta desert, red-rock mesa, dry savanna earth
@@ -197,7 +231,8 @@ export function excludeSegmentOnMask(
   u1: number,
   v1: number,
   radiusUv: number,
-  size: number = MASK_SIZE
+  size: number = MASK_SIZE,
+  value: number = BiomeCell.Excluded
 ): void {
   const px0 = u0 * (size - 1);
   const py0 = v0 * (size - 1);
@@ -217,31 +252,55 @@ export function excludeSegmentOnMask(
     for (let y = minY; y <= maxY; y++) {
       for (let x = minX; x <= maxX; x++) {
         if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= radPx * radPx) {
-          mask[y * size + x] = BiomeCell.Excluded;
+          mask[y * size + x] = value;
         }
       }
     }
   }
 }
 
+export const TREE_BANK_SETBACK_M = 2.0;
+export const SHORELINE_BAND_M = 3.5;
+
+export function isTreeSpecies(species: VegetationSpecies | null | undefined): boolean {
+  return (
+    species === 'conifer' ||
+    species === 'broadleaf' ||
+    species === 'birch' ||
+    species === 'cypress' ||
+    species === 'palm'
+  );
+}
+
 /**
- * Scanline-fills a closed UV polygon (e.g. OSM lake, reservoir, or riverbank) as Excluded on the biome mask.
+ * Scanline-fills a closed UV polygon with optional island holes as Excluded on the biome mask.
+ * Holes (islands) are preserved via combined even-odd scanline crossings.
  */
-export function excludePolygonOnMask(
+export function excludePolygonWithHolesOnMask(
   mask: Uint8Array,
-  uvPts: Array<[number, number]>,
-  size: number = MASK_SIZE
+  outerUv: ReadonlyArray<[number, number]>,
+  holesUv: ReadonlyArray<ReadonlyArray<[number, number]>>,
+  size: number = MASK_SIZE,
+  value: number = BiomeCell.Excluded
 ): void {
-  if (uvPts.length < 3) return;
+  if (outerUv.length < 3) return;
+  const allRings: Array<Array<[number, number]>> = [];
   let minY = size;
   let maxY = -1;
-  const pts = uvPts.map(([u, v]) => {
-    const px = u * (size - 1);
-    const py = v * (size - 1);
-    if (py < minY) minY = py;
-    if (py > maxY) maxY = py;
-    return [px, py] as [number, number];
-  });
+
+  const convert = (ring: ReadonlyArray<[number, number]>) =>
+    ring.map(([u, v]) => {
+      const px = u * (size - 1);
+      const py = v * (size - 1);
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+      return [px, py] as [number, number];
+    });
+
+  allRings.push(convert(outerUv));
+  for (let h = 0; h < holesUv.length; h++) {
+    if (holesUv[h].length >= 3) allRings.push(convert(holesUv[h]));
+  }
 
   const yStart = Math.max(0, Math.floor(minY));
   const yEnd = Math.min(size - 1, Math.ceil(maxY));
@@ -251,11 +310,14 @@ export function excludePolygonOnMask(
   for (let y = yStart; y <= yEnd; y++) {
     xs.length = 0;
     const sy = y + 0.5;
-    for (let i = 0; i < pts.length; i++) {
-      const [x1, y1] = pts[i];
-      const [x2, y2] = pts[(i + 1) % pts.length];
-      if ((y1 <= sy && y2 > sy) || (y2 <= sy && y1 > sy)) {
-        xs.push(x1 + ((sy - y1) * (x2 - x1)) / (y2 - y1));
+    for (let r = 0; r < allRings.length; r++) {
+      const pts = allRings[r];
+      for (let i = 0; i < pts.length; i++) {
+        const [x1, y1] = pts[i];
+        const [x2, y2] = pts[(i + 1) % pts.length];
+        if ((y1 <= sy && y2 > sy) || (y2 <= sy && y1 > sy)) {
+          xs.push(x1 + ((sy - y1) * (x2 - x1)) / (y2 - y1));
+        }
       }
     }
     if (xs.length < 2) continue;
@@ -264,10 +326,22 @@ export function excludePolygonOnMask(
       const x0 = Math.max(0, Math.floor(xs[i]));
       const x1 = Math.min(size - 1, Math.ceil(xs[i + 1]));
       for (let x = x0; x <= x1; x++) {
-        mask[y * size + x] = BiomeCell.Excluded;
+        mask[y * size + x] = value;
       }
     }
   }
+}
+
+/**
+ * Scanline-fills a closed UV polygon (e.g. OSM lake, reservoir, or riverbank) on the biome mask.
+ */
+export function excludePolygonOnMask(
+  mask: Uint8Array,
+  uvPts: Array<[number, number]>,
+  size: number = MASK_SIZE,
+  value: number = BiomeCell.Excluded
+): void {
+  excludePolygonWithHolesOnMask(mask, uvPts, [], size, value);
 }
 
 export interface PlacementDecision {
@@ -284,7 +358,7 @@ export interface PlacementDecision {
 /**
  * Decides which realistic vegetation species (if any) belongs at world (x, z)
  * given biome cell, ground elevation, raw DEM elevation, surface normal Y (slope),
- * latitude, longitude, and cell hash.
+ * latitude, longitude, cell hash, and optional geometric distance to nearest water edge (meters).
  */
 export function chooseVegetationAt(
   gx: number,
@@ -297,9 +371,63 @@ export function chooseVegetationAt(
   lat: number,
   isNearField: boolean,
   lon: number = 0,
-  rawAltitude: number = altitude
+  rawAltitude: number = altitude,
+  waterEdgeDistM: number = Infinity
 ): PlacementDecision | null {
-  if (biome === BiomeCell.Excluded) return null;
+  const decision = chooseVegetationBaseAt(
+    gx,
+    gz,
+    wx,
+    wz,
+    biome,
+    altitude,
+    normalY,
+    lat,
+    isNearField,
+    lon,
+    rawAltitude,
+    waterEdgeDistM
+  );
+
+  // Enforce shoreline setback: no vegetation inside water (<= 0m), no trees within 2m of water edge,
+  // while allowing riparian shrubs/reeds/grass in the thin bank-edge band.
+  if (waterEdgeDistM <= 0) return null;
+  if (waterEdgeDistM < TREE_BANK_SETBACK_M && decision && isTreeSpecies(decision.species)) {
+    const rBank = hash2(gx + 613, gz + 887);
+    if (rBank < 0.42 && waterEdgeDistM >= 0.45) {
+      return {
+        ...decision,
+        species: 'shrub',
+        scale: clamp(decision.scale * 0.72, 0.45, 1.05),
+      };
+    }
+    if (isNearField && rBank < 0.88) {
+      return {
+        ...decision,
+        species: 'grass',
+        scale: 0.85 + rBank * 0.55,
+      };
+    }
+    return null;
+  }
+  return decision;
+}
+
+function chooseVegetationBaseAt(
+  gx: number,
+  gz: number,
+  wx: number,
+  wz: number,
+  biome: BiomeCell,
+  altitude: number,
+  normalY: number,
+  lat: number,
+  isNearField: boolean,
+  lon: number,
+  rawAltitude: number,
+  waterEdgeDistM: number
+): PlacementDecision | null {
+  if (biome === BiomeCell.Excluded || biome === BiomeCell.Water || waterEdgeDistM <= 0) return null;
 
   // Hard sea-level flat water guard (prevents trees on ocean/estuaries outside deep inland basins)
   if (rawAltitude <= 0.6 && rawAltitude > -15 && normalY > 0.992) {
@@ -310,6 +438,46 @@ export function chooseVegetationAt(
   const altRatio = altitude / treeline;
   const tempC = estimateMeanTempC(lat, lon, altitude);
   const ecoregion = classifyEcoregion(lat, lon, altitude, biome);
+
+  // Thin bank-edge riparian rule (0..3.5m from water): allow reeds/grass/shrubs along vegetated banks
+  if (
+    waterEdgeDistM > 0 &&
+    waterEdgeDistM <= SHORELINE_BAND_M &&
+    normalY >= 0.72 &&
+    altRatio <= 1.05 &&
+    biome !== BiomeCell.Rock &&
+    biome !== BiomeCell.AridScrub
+  ) {
+    const rShore = hash2(gx + 433, gz + 509);
+    const rShore2 = hash2(gx + 701, gz + 919);
+    if (waterEdgeDistM < TREE_BANK_SETBACK_M) {
+      if (rShore < 0.36 && waterEdgeDistM >= 0.4) {
+        return {
+          species: 'shrub',
+          scale: 0.58 + rShore2 * 0.52,
+          yaw: rShore2 * Math.PI * 2,
+          tiltX: (rShore - 0.5) * 0.1,
+          tiltZ: (rShore2 - 0.5) * 0.1,
+          hueShift: (rShore - 0.5) * 0.05,
+          satShift: 0.04,
+          lightShift: (rShore2 - 0.5) * 0.08,
+        };
+      }
+      if (isNearField && rShore < 0.85) {
+        return {
+          species: 'grass',
+          scale: 0.8 + rShore2 * 0.6,
+          yaw: rShore * Math.PI * 2,
+          tiltX: (rShore2 - 0.5) * 0.12,
+          tiltZ: (rShore - 0.5) * 0.12,
+          hueShift: (rShore2 - 0.5) * 0.05,
+          satShift: 0.06,
+          lightShift: (rShore - 0.5) * 0.08,
+        };
+      }
+      return null;
+    }
+  }
 
   const r1 = hash2(gx + 31, gz + 17);
   const r2 = hash2(gx + 97, gz + 53);

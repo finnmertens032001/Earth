@@ -29,7 +29,12 @@ function modInt(n: number, period: number): number {
 }
 
 function hash3Int(x: number, y: number, z: number, seed: number): number {
-  let h = (x * 374761393 + y * 668265263 + z * 2147483647 + seed * 1597334677) | 0;
+  let h = (
+    Math.imul(x, 374761393) +
+    Math.imul(y, 668265263) +
+    Math.imul(z, 1442695041) +
+    Math.imul(seed, 1597334677)
+  ) | 0;
   h = Math.imul(h ^ (h >>> 13), 1274126177);
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
@@ -193,8 +198,8 @@ function tileableValueNoise2D(u: number, v: number, period: number, seed: number
   const py = v * period;
   const ix0 = Math.floor(px);
   const iy0 = Math.floor(py);
-  const fx = smoothstep(px - ix0);
-  const fy = smoothstep(py - iy0);
+  const fx = quintic(px - ix0);
+  const fy = quintic(py - iy0);
   const x0 = modInt(ix0, period);
   const x1 = modInt(ix0 + 1, period);
   const y0 = modInt(iy0, period);
@@ -283,8 +288,8 @@ export function buildCloudShapeVolume3D(size = 64): CloudVolumeData {
 export function buildCloudDetailVolume3D(size = 32): CloudVolumeData {
   const data = new Uint8Array(size * size * size * 4);
   const w4 = buildWorleyGrid3D(4, 521);
-  const w8 = buildWorleyGrid3D(8, 631);
-  const w12 = buildWorleyGrid3D(12, 743);
+  const w7 = buildWorleyGrid3D(7, 631);
+  const w10 = buildWorleyGrid3D(10, 743);
 
   const inv = 1 / size;
   let ptr = 0;
@@ -295,13 +300,13 @@ export function buildCloudDetailVolume3D(size = 32): CloudVolumeData {
       for (let x = 0; x < size; x++) {
         const wx = (x + 0.5) * inv;
         const d4 = evalWorley3D(w4, 4, wx, wy, wz);
-        const d8 = evalWorley3D(w8, 8, wx, wy, wz);
-        const d12 = evalWorley3D(w12, 12, wx, wy, wz);
+        const d7 = evalWorley3D(w7, 7, wx, wy, wz);
+        const d10 = evalWorley3D(w10, 10, wx, wy, wz);
         const turb = tileablePerlinFbm3D(wx, wy, wz, 4, 2, 853);
 
         data[ptr++] = Math.round(d4 * 255);
-        data[ptr++] = Math.round(d8 * 255);
-        data[ptr++] = Math.round(d12 * 255);
+        data[ptr++] = Math.round(d7 * 255);
+        data[ptr++] = Math.round(d10 * 255);
         data[ptr++] = Math.round(turb * 255);
       }
     }
@@ -355,4 +360,142 @@ export function buildCloudWeatherMap2D(size = 256): CloudWeatherData {
     }
   }
   return { size, data };
+}
+
+export interface BlueNoiseData {
+  size: number;
+  data: Uint8Array;
+}
+
+/**
+ * Generates a tileable 2D RGBA8 Void-and-Cluster blue-noise texture (default 64x64)
+ * for lattice-free volumetric raymarch jittering, god-ray jittering, and dithering.
+ * R: primary blue noise [0..255], G: toroidally shifted decorrelated blue noise.
+ */
+export function buildCloudBlueNoise2D(size = 64): BlueNoiseData {
+  const n = size;
+  const total = n * n;
+  const radius = 3;
+  const sigma2 = 2 * 1.45 * 1.45;
+  const kSize = 2 * radius + 1;
+  const kernel = new Float32Array(kSize * kSize);
+  for (let dy = -radius; dy <= radius; dy++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      kernel[(dy + radius) * kSize + (dx + radius)] = Math.exp(-(dx * dx + dy * dy) / sigma2);
+    }
+  }
+
+  let rng = 0x51a7b3d9;
+  const nextRand = (): number => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng / 4294967296;
+  };
+
+  const binary = new Uint8Array(total);
+  const energy = new Float32Array(total);
+
+  const splat = (idx: number, sign: number): void => {
+    const cx = idx % n;
+    const cy = (idx / n) | 0;
+    let k = 0;
+    for (let dy = -radius; dy <= radius; dy++) {
+      const y = (cy + dy + n) % n;
+      const row = y * n;
+      for (let dx = -radius; dx <= radius; dx++) {
+        const x = (cx + dx + n) % n;
+        energy[row + x] += sign * kernel[k++];
+      }
+    }
+  };
+
+  const seedCount = Math.max(16, Math.round(total * 0.1));
+  let placed = 0;
+  while (placed < seedCount) {
+    const idx = (nextRand() * total) | 0;
+    if (!binary[idx]) {
+      binary[idx] = 1;
+      splat(idx, 1);
+      placed++;
+    }
+  }
+
+  // Relax initial seed pattern into uniform blue-noise prototype
+  const relaxIters = Math.min(400, seedCount * 2);
+  for (let iter = 0; iter < relaxIters; iter++) {
+    let maxE = -1;
+    let maxI = 0;
+    for (let i = 0; i < total; i++) {
+      if (binary[i] && energy[i] > maxE) {
+        maxE = energy[i];
+        maxI = i;
+      }
+    }
+    binary[maxI] = 0;
+    splat(maxI, -1);
+
+    let minE = 1e9;
+    let minI = 0;
+    for (let i = 0; i < total; i++) {
+      if (!binary[i] && energy[i] < minE) {
+        minE = energy[i];
+        minI = i;
+      }
+    }
+    binary[minI] = 1;
+    splat(minI, 1);
+    if (minI === maxI) break;
+  }
+
+  const rank = new Uint16Array(total);
+  const initBin = new Uint8Array(binary);
+  const initEnergy = new Float32Array(energy);
+
+  for (let r = seedCount - 1; r >= 0; r--) {
+    let maxE = -1;
+    let maxI = 0;
+    for (let i = 0; i < total; i++) {
+      if (binary[i] && energy[i] > maxE) {
+        maxE = energy[i];
+        maxI = i;
+      }
+    }
+    binary[maxI] = 0;
+    splat(maxI, -1);
+    rank[maxI] = r;
+  }
+
+  binary.set(initBin);
+  energy.set(initEnergy);
+  for (let r = seedCount; r < total; r++) {
+    let minE = 1e9;
+    let minI = 0;
+    for (let i = 0; i < total; i++) {
+      if (!binary[i] && energy[i] < minE) {
+        minE = energy[i];
+        minI = i;
+      }
+    }
+    binary[minI] = 1;
+    splat(minI, 1);
+    rank[minI] = r;
+  }
+
+  const data = new Uint8Array(total * 4);
+  const shiftX = Math.max(1, (n * 0.57) | 0);
+  const shiftY = Math.max(1, (n * 0.31) | 0);
+  const scale = 255 / Math.max(1, total - 1);
+  let ptr = 0;
+  for (let y = 0; y < n; y++) {
+    const sy = (y + shiftY) % n;
+    for (let x = 0; x < n; x++) {
+      const sx = (x + shiftX) % n;
+      const v0 = Math.round(rank[y * n + x] * scale);
+      const v1 = Math.round(rank[sy * n + sx] * scale);
+      data[ptr++] = v0;
+      data[ptr++] = v1;
+      data[ptr++] = v0;
+      data[ptr++] = 255;
+    }
+  }
+  return { size: n, data };
 }

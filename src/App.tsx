@@ -51,6 +51,8 @@ const INITIAL_HUD: HudSnapshot = {
   status: 'Initializing terrain...',
   ready: false,
   pointerLocked: false,
+  maskDebug: false,
+  fovDeg: 68,
 };
 
 export default function App() {
@@ -328,6 +330,8 @@ export default function App() {
           engineRef.current?.setAudioEnabled(next);
         }}
         onFlyToggle={() => engineRef.current?.toggleFlyMode()}
+        onMaskDebugToggle={() => engineRef.current?.toggleMaskDebug()}
+        onResetFov={() => engineRef.current?.resetFov()}
         onSnapshot={handleSnapshot}
         onHelpToggle={setShowHelp}
       />

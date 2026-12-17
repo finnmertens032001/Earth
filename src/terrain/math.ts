@@ -2,9 +2,69 @@ export const TILE_RES = 256;
 export const ZOOM = 13;
 export const NUM_TILES = 2 ** ZOOM;
 export const EYE_HEIGHT = 1.7;
+export const DEFAULT_FOV_DEG = 68;
+export const MIN_FOV_DEG = 6;
+export const MAX_FOV_DEG = 105;
 
 export const clamp = (v: number, a: number, b: number): number =>
   Math.min(Math.max(v, a), b);
+
+/**
+ * Angular perspective magnification relative to DEFAULT_FOV_DEG (e.g. 68° -> 1.0x, 6° -> ~12.87x).
+ */
+export function computeZoomFactor(fovDeg: number, defaultFovDeg: number = DEFAULT_FOV_DEG): number {
+  const clamped = clamp(fovDeg, MIN_FOV_DEG, MAX_FOV_DEG);
+  const tanHalfDefault = Math.tan((defaultFovDeg * Math.PI) / 360);
+  const tanHalfCur = Math.tan((clamped * Math.PI) / 360);
+  return tanHalfDefault / Math.max(1e-4, tanHalfCur);
+}
+
+/**
+ * Evaluates whether a world XZ circle (center targetX/targetZ, radius padMeters) intersects
+ * the camera's horizontal view cone, and returns normalized alignment in [0, 2] (0 = dead center).
+ */
+export function horizontalViewConeMetrics(
+  camX: number,
+  camZ: number,
+  yaw: number,
+  fovDeg: number,
+  aspect: number,
+  targetX: number,
+  targetZ: number,
+  padMeters: number
+): { inCone: boolean; dist: number; alignPenalty: number } {
+  const vx = targetX - camX;
+  const vz = targetZ - camZ;
+  const dist = Math.hypot(vx, vz);
+  if (dist <= Math.max(1, padMeters)) {
+    return { inCone: true, dist, alignPenalty: 0 };
+  }
+  const fwdX = -Math.sin(yaw);
+  const fwdZ = -Math.cos(yaw);
+  const cosAngle = clamp((vx * fwdX + vz * fwdZ) / dist, -1, 1);
+  const tanHalfV = Math.tan((clamp(fovDeg, MIN_FOV_DEG, MAX_FOV_DEG) * Math.PI) / 360);
+  const halfHorizAngle = Math.atan(tanHalfV * Math.max(0.5, aspect)) + 0.08;
+  const angularPad = Math.asin(Math.min(1, padMeters / dist));
+  const inCone = cosAngle >= Math.cos(Math.min(Math.PI, halfHorizAngle + angularPad));
+  return {
+    inCone,
+    dist,
+    alignPenalty: 1 - cosAngle,
+  };
+}
+
+export function isPointInHorizontalViewCone(
+  camX: number,
+  camZ: number,
+  yaw: number,
+  fovDeg: number,
+  aspect: number,
+  targetX: number,
+  targetZ: number,
+  padMeters: number
+): boolean {
+  return horizontalViewConeMetrics(camX, camZ, yaw, fovDeg, aspect, targetX, targetZ, padMeters).inCone;
+}
 
 export interface OriginState {
   tx0: number;
@@ -96,6 +156,42 @@ export function triH(H: Float32Array, u: number, v: number): number {
   const c = H[(j + 1) * TILE_RES + i];
   const e = H[(j + 1) * TILE_RES + i + 1];
   return fx + fz <= 1 ? a + fx * (b - a) + fz * (c - a) : e + (1 - fx) * (c - e) + (1 - fz) * (b - e);
+}
+
+function cubicCatmull(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const v =
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+  const lo = Math.min(p1, p2) - Math.abs(p2 - p1) * 0.25;
+  const hi = Math.max(p1, p2) + Math.abs(p2 - p1) * 0.25;
+  return clamp(v, lo, hi);
+}
+
+/**
+ * Overshoot-clamped Catmull-Rom bicubic interpolation on a 256x256 elevation grid
+ * so coastal slopes crossing sea level curve smoothly without pixel stair-steps.
+ */
+export function bicubicH(H: Float32Array, u: number, v: number): number {
+  u = clamp(u, 0, TILE_RES - 1.001);
+  v = clamp(v, 0, TILE_RES - 1.001);
+  const i = u | 0;
+  const j = v | 0;
+  const fx = u - i;
+  const fz = v - j;
+
+  const sample = (sx: number, sy: number) =>
+    H[clamp(sy, 0, TILE_RES - 1) * TILE_RES + clamp(sx, 0, TILE_RES - 1)];
+
+  const r0 = cubicCatmull(sample(i - 1, j - 1), sample(i, j - 1), sample(i + 1, j - 1), sample(i + 2, j - 1), fx);
+  const r1 = cubicCatmull(sample(i - 1, j), sample(i, j), sample(i + 1, j), sample(i + 2, j), fx);
+  const r2 = cubicCatmull(sample(i - 1, j + 1), sample(i, j + 1), sample(i + 1, j + 1), sample(i + 2, j + 1), fx);
+  const r3 = cubicCatmull(sample(i - 1, j + 2), sample(i, j + 2), sample(i + 1, j + 2), sample(i + 2, j + 2), fx);
+  return cubicCatmull(r0, r1, r2, r3, fz);
 }
 
 /**
