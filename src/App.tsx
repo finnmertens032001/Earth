@@ -5,7 +5,12 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { ControlsOverlay } from './components/ControlsOverlay';
-import { QUALITY_PRESETS, TIME_PRESET_HOURS } from './terrain/atmosphere';
+import {
+  formatIsoDateUtc,
+  QUALITY_PRESETS,
+  TIME_PRESET_HOURS,
+  type SkyClockMode,
+} from './terrain/atmosphere';
 import {
   TerrainEngine,
   type HudSnapshot,
@@ -13,6 +18,8 @@ import {
   type TimePresetId,
   type WeatherType,
 } from './terrain/TerrainEngine';
+
+const DEFAULT_DATE_ISO = formatIsoDateUtc(Date.now());
 
 const INITIAL_HUD: HudSnapshot = {
   lat: 46.65351,
@@ -24,6 +31,12 @@ const INITIAL_HUD: HudSnapshot = {
   osmQueue: 0,
   vegCount: 0,
   timeHours: TIME_PRESET_HOURS.noon,
+  dateIso: DEFAULT_DATE_ISO,
+  clockMode: 'custom',
+  moonPhaseName: 'First Quarter',
+  moonIllumination: 0.5,
+  moonAltitudeDeg: 0,
+  lstHours: 0,
   status: 'Initializing terrain...',
   ready: false,
   pointerLocked: false,
@@ -44,7 +57,10 @@ export default function App() {
   const [canyonCarve, setCanyonCarve] = useState(40);
   const [vegDensity, setVegDensity] = useState(1.2);
   const [timeHours, setTimeHours] = useState(TIME_PRESET_HOURS.noon);
+  const [dateIso, setDateIso] = useState(DEFAULT_DATE_ISO);
+  const [clockMode, setClockMode] = useState<SkyClockMode>('custom');
   const [timeSpeed, setTimeSpeed] = useState(0);
+  const [constellationsEnabled, setConstellationsEnabled] = useState(false);
   const [weather, setWeather] = useState<WeatherType>('clear');
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [showHelp, setShowHelp] = useState(() => {
@@ -70,7 +86,10 @@ export default function App() {
         qualityPreset: 'balanced',
         shadowsEnabled: QUALITY_PRESETS.balanced.shadowsEnabled,
         timeHours: TIME_PRESET_HOURS.noon,
+        dateIso: DEFAULT_DATE_ISO,
+        clockMode: 'custom',
         timeSpeed: 0,
+        constellationsEnabled: false,
         weather: 'clear',
         audioEnabled: false,
       },
@@ -113,7 +132,8 @@ export default function App() {
     engineRef.current?.setQualityPreset(presetId);
   };
 
-  const activeTimeHours = timeSpeed > 0 ? hud.timeHours : timeHours;
+  const activeTimeHours = clockMode === 'realtime' || timeSpeed > 0 ? hud.timeHours : timeHours;
+  const activeDateIso = clockMode === 'realtime' || timeSpeed > 0 ? hud.dateIso : dateIso;
 
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 select-none">
@@ -133,7 +153,10 @@ export default function App() {
         canyonCarve={canyonCarve}
         osmEnabled={osmEnabled}
         timeHours={activeTimeHours}
+        dateIso={activeDateIso}
+        clockMode={clockMode}
         timeSpeed={timeSpeed}
+        constellationsEnabled={constellationsEnabled}
         weather={weather}
         audioEnabled={audioEnabled}
         showHelp={showHelp}
@@ -168,20 +191,47 @@ export default function App() {
           engineRef.current?.setOsmEnabled(val);
         }}
         onTimeHoursChange={(hours) => {
+          if (clockMode === 'realtime') setClockMode('custom');
           setTimeHours(hours);
           engineRef.current?.setTimeHours(hours);
         }}
         onTimePresetChange={(presetId: TimePresetId) => {
+          if (clockMode === 'realtime') setClockMode('custom');
           const h = TIME_PRESET_HOURS[presetId];
           setTimeHours(h);
           engineRef.current?.setTimePreset(presetId);
         }}
+        onDateIsoChange={(nextDate) => {
+          if (!nextDate) return;
+          if (clockMode === 'realtime') setClockMode('custom');
+          setDateIso(nextDate);
+          engineRef.current?.setDateIso(nextDate);
+        }}
+        onClockModeToggle={() => {
+          const next: SkyClockMode = clockMode === 'realtime' ? 'custom' : 'realtime';
+          setClockMode(next);
+          if (next === 'realtime') {
+            setTimeSpeed(0);
+          } else {
+            setTimeHours(hud.timeHours);
+            setDateIso(hud.dateIso);
+          }
+          engineRef.current?.setClockMode(next);
+        }}
         onTimeSpeedChange={(speed) => {
+          if (speed > 0 && clockMode === 'realtime') {
+            setClockMode('custom');
+          }
           if (speed === 0 && timeSpeed > 0) {
             setTimeHours(hud.timeHours);
+            setDateIso(hud.dateIso);
           }
           setTimeSpeed(speed);
           engineRef.current?.setTimeSpeed(speed);
+        }}
+        onConstellationsToggle={(enabled) => {
+          setConstellationsEnabled(enabled);
+          engineRef.current?.setConstellationsEnabled(enabled);
         }}
         onWeatherChange={(val) => {
           setWeather(val);

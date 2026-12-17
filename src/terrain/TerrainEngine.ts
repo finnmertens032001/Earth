@@ -47,16 +47,25 @@ import {
 } from './vegetationMeshes';
 
 import {
-  advanceTimeOfDay,
   computeAtmosphereState,
+  createEmptyAtmosphereState,
+  formatIsoDateUtc,
+  localDateAndSolarHoursToUtcMs,
   QUALITY_PRESETS,
   TIME_PRESET_HOURS,
+  utcMsToLocalSolarHours,
+  type AtmosphereState,
   type QualityPresetId,
+  type SkyClockMode,
   type TimePresetId,
   type WeatherType,
 } from './atmosphere';
+import {
+  buildStarCatalogBuffers,
+  type BuiltConstellationLabel,
+} from './starCatalog';
 
-export type { QualityPresetId, TimePresetId, WeatherType };
+export type { QualityPresetId, SkyClockMode, TimePresetId, WeatherType };
 
 export interface HudSnapshot {
   lat: number;
@@ -68,6 +77,12 @@ export interface HudSnapshot {
   osmQueue: number;
   vegCount: number;
   timeHours: number;
+  dateIso: string;
+  clockMode: SkyClockMode;
+  moonPhaseName: string;
+  moonIllumination: number;
+  moonAltitudeDeg: number;
+  lstHours: number;
   status: string;
   ready: boolean;
   pointerLocked: boolean;
@@ -84,7 +99,10 @@ export interface EngineInitialConfig {
   qualityPreset: QualityPresetId;
   shadowsEnabled: boolean;
   timeHours: number;
+  dateIso: string;
+  clockMode: SkyClockMode;
   timeSpeed: number;
+  constellationsEnabled: boolean;
   weather: WeatherType;
   audioEnabled: boolean;
 }
@@ -155,13 +173,45 @@ export class TerrainEngine {
   private fillLight: THREE.DirectionalLight;
   private fog: THREE.FogExp2;
   private skyMesh: THREE.Mesh;
+  private celestialGroup: THREE.Group;
+  private equatorialFrameGroup: THREE.Group;
+  private moonMesh: THREE.Mesh;
+  private starPoints: THREE.Points;
+  private constellationGroup: THREE.Group;
+  private constellationLines: THREE.LineSegments;
+  private constellationSprites: Array<{
+    sprite: THREE.Sprite;
+    eqjDir: [number, number, number];
+  }> = [];
   private skyUniforms: {
     uSunDir: { value: THREE.Vector3 };
+    uMoonDir: { value: THREE.Vector3 };
+    uMoonGlow: { value: number };
     uSkyZenith: { value: THREE.Color };
     uSkyHorizon: { value: THREE.Color };
     uSunGlow: { value: THREE.Color };
     uSunDisc: { value: number };
     uShaderQuality: { value: number };
+    uWorldToGalMat: { value: THREE.Matrix3 };
+    uMilkyWayVis: { value: number };
+  };
+  private moonUniforms: {
+    uSunDir: { value: THREE.Vector3 };
+    uMoonDir: { value: THREE.Vector3 };
+    uMoonSize: { value: number };
+    uMoonExtinction: { value: number };
+    uMoonIllum: { value: number };
+    uMoonVis: { value: number };
+  };
+  private starUniforms: {
+    uTime: { value: number };
+    uStarVis: { value: number };
+    uPixelRatio: { value: number };
+    uShaderQuality: { value: number };
+  };
+  private constellationUniforms: {
+    uStarVis: { value: number };
+    uLineColor: { value: THREE.Color };
   };
   private isSoftwareGl: boolean;
 
@@ -198,9 +248,14 @@ export class TerrainEngine {
   private castShrubShadows = false;
   private texAnisotropy = 2;
   private timeHours: number;
+  private dateIso: string;
+  private dateMs: number;
+  private clockMode: SkyClockMode;
   private timeSpeed: number;
+  private constellationsEnabled: boolean;
   private weather: WeatherType;
   private statusText = 'Initializing terrain...';
+  private readonly atmState: AtmosphereState = createEmptyAtmosphereState();
 
   // Player state
   private player = {
@@ -212,6 +267,10 @@ export class TerrainEngine {
   };
   private keys: Record<string, boolean> = {};
   private pointerLocked = false;
+  private isDraggingLook = false;
+  private dragMoved = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
 
   // Procedural terrain micro-detail noise texture & shared shader uniforms
   private noiseTex: THREE.CanvasTexture;
@@ -280,8 +339,18 @@ export class TerrainEngine {
     this.vegDensity = config.vegDensity;
     this.qualityPreset = config.qualityPreset;
     this.shadowsEnabled = config.shadowsEnabled;
+    const initialParsed = parseCoords(config.coords) || [46.6535098, 25.0293113];
+    this.centerLat = initialParsed[0];
+    this.centerLon = initialParsed[1];
     this.timeHours = config.timeHours;
+    this.dateIso = config.dateIso;
+    this.clockMode = config.clockMode;
+    this.dateMs =
+      this.clockMode === 'realtime'
+        ? Date.now()
+        : localDateAndSolarHoursToUtcMs(this.dateIso, this.timeHours, this.centerLon);
     this.timeSpeed = config.timeSpeed;
+    this.constellationsEnabled = config.constellationsEnabled;
     this.weather = config.weather;
 
     const preset = QUALITY_PRESETS[this.qualityPreset];
@@ -314,17 +383,63 @@ export class TerrainEngine {
     this.camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.6, 40000);
     this.camera.rotation.order = 'YXZ';
 
-    // Procedural Rayleigh/Mie sky dome (no stars at night, no clouds)
+    // Celestial sphere root centered on player every frame
+    this.celestialGroup = new THREE.Group();
+    this.scene.add(this.celestialGroup);
+
+    // Procedural Rayleigh/Mie sky dome + Galactic Milky Way band
     this.skyUniforms = {
       uSunDir: { value: new THREE.Vector3(0.4, 0.8, 0.3).normalize() },
+      uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
+      uMoonGlow: { value: 0.0 },
       uSkyZenith: { value: new THREE.Color(0x3878d1) },
       uSkyHorizon: { value: new THREE.Color(0xa3c7e6) },
       uSunGlow: { value: new THREE.Color(0xfff1d6) },
       uSunDisc: { value: 1.0 },
       uShaderQuality: { value: preset.shaderQuality },
+      uWorldToGalMat: { value: new THREE.Matrix3() },
+      uMilkyWayVis: { value: 0.0 },
     };
     this.skyMesh = this.createSkyDome();
-    this.scene.add(this.skyMesh);
+    this.celestialGroup.add(this.skyMesh);
+
+    // Phased Moon billboard
+    this.moonUniforms = {
+      uSunDir: { value: this.skyUniforms.uSunDir.value },
+      uMoonDir: { value: this.skyUniforms.uMoonDir.value },
+      uMoonSize: { value: 1850 },
+      uMoonExtinction: { value: 0.0 },
+      uMoonIllum: { value: 0.5 },
+      uMoonVis: { value: 1.0 },
+    };
+    this.moonMesh = this.createMoonMesh();
+    this.celestialGroup.add(this.moonMesh);
+
+    // J2000 Equatorial frame rotated into local observer horizon via Rotation_EQJ_HOR
+    this.equatorialFrameGroup = new THREE.Group();
+    this.equatorialFrameGroup.matrixAutoUpdate = false;
+    this.celestialGroup.add(this.equatorialFrameGroup);
+
+    const catalog = buildStarCatalogBuffers(26500, 2400);
+    this.starUniforms = {
+      uTime: { value: 0 },
+      uStarVis: { value: 0.0 },
+      uPixelRatio: { value: 1.0 },
+      uShaderQuality: { value: preset.shaderQuality },
+    };
+    this.starPoints = this.createStarField(catalog, preset.maxStars);
+    this.equatorialFrameGroup.add(this.starPoints);
+
+    this.constellationUniforms = {
+      uStarVis: { value: 0.0 },
+      uLineColor: { value: new THREE.Color(0x7fb4eb) },
+    };
+    const constel = this.createConstellations(catalog);
+    this.constellationGroup = constel.group;
+    this.constellationLines = constel.lines;
+    this.constellationSprites = constel.sprites;
+    this.constellationGroup.visible = this.constellationsEnabled;
+    this.equatorialFrameGroup.add(this.constellationGroup);
 
     // Warm/cool directional + hemisphere lighting rig with texel-snapped sun shadow frustum
     this.hemiLight = new THREE.HemisphereLight(0xdceeff, 0x6b7d58, 1.1);
@@ -538,7 +653,9 @@ export class TerrainEngine {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('mousemove', this.handleMouseMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
     document.addEventListener('pointerlockchange', this.handlePointerLockChange);
+    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.addEventListener('click', this.handleCanvasClick);
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
@@ -549,7 +666,9 @@ export class TerrainEngine {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('mousemove', this.handleMouseMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
     document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
+    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.removeEventListener('click', this.handleCanvasClick);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
@@ -570,6 +689,7 @@ export class TerrainEngine {
     const pr = this.isSoftwareGl ? 1 : clamp(this.renderScale, 0.5, 1.5);
     this.renderer.setPixelRatio(pr);
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+    this.starUniforms.uPixelRatio.value = pr;
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
   };
@@ -588,10 +708,32 @@ export class TerrainEngine {
     this.keys[e.code] = false;
   };
 
+  private handlePointerDown = (e: PointerEvent): void => {
+    if (document.pointerLockElement === this.renderer.domElement || e.button !== 0) return;
+    this.isDraggingLook = true;
+    this.dragMoved = false;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+  };
+
+  private handlePointerUp = (): void => {
+    this.isDraggingLook = false;
+  };
+
   private handleMouseMove = (e: MouseEvent): void => {
-    if (document.pointerLockElement !== this.renderer.domElement) return;
-    this.player.yaw -= e.movementX * 0.0022;
-    this.player.pitch = clamp(this.player.pitch - e.movementY * 0.0022, -1.5, 1.5);
+    if (document.pointerLockElement === this.renderer.domElement) {
+      this.player.yaw -= e.movementX * 0.0022;
+      this.player.pitch = clamp(this.player.pitch - e.movementY * 0.0022, -1.5, 1.5);
+      return;
+    }
+    if (!this.isDraggingLook) return;
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    if (Math.hypot(dx, dy) > 1.5) this.dragMoved = true;
+    this.player.yaw -= dx * 0.004;
+    this.player.pitch = clamp(this.player.pitch - dy * 0.004, -1.5, 1.5);
   };
 
   private handlePointerLockChange = (): void => {
@@ -600,6 +742,10 @@ export class TerrainEngine {
   };
 
   private handleCanvasClick = (): void => {
+    if (this.dragMoved) {
+      this.dragMoved = false;
+      return;
+    }
     this.renderer.domElement.requestPointerLock?.();
   };
 
@@ -669,6 +815,8 @@ export class TerrainEngine {
     this.terrainUniforms.uShaderQuality.value = preset.shaderQuality;
     this.foliageUniforms.uShaderQuality.value = preset.shaderQuality;
     this.skyUniforms.uShaderQuality.value = preset.shaderQuality;
+    this.starUniforms.uShaderQuality.value = preset.shaderQuality;
+    this.starPoints.geometry.setDrawRange(0, preset.maxStars);
 
     this.handleResize();
 
@@ -732,7 +880,9 @@ export class TerrainEngine {
   }
 
   public setTimeHours(hours: number): void {
+    this.clockMode = 'custom';
     this.timeHours = ((hours % 24) + 24) % 24;
+    this.dateMs = localDateAndSolarHoursToUtcMs(this.dateIso, this.timeHours, this.centerLon);
     this.applyAtmosphere();
     this.emitHud(true);
   }
@@ -741,8 +891,39 @@ export class TerrainEngine {
     this.setTimeHours(TIME_PRESET_HOURS[presetId]);
   }
 
+  public setDateIso(dateIso: string): void {
+    this.clockMode = 'custom';
+    this.dateIso = dateIso;
+    this.dateMs = localDateAndSolarHoursToUtcMs(this.dateIso, this.timeHours, this.centerLon);
+    this.applyAtmosphere();
+    this.emitHud(true);
+  }
+
+  public setClockMode(mode: SkyClockMode): void {
+    this.clockMode = mode;
+    if (mode === 'realtime') {
+      this.timeSpeed = 0;
+      this.dateMs = Date.now();
+      this.dateIso = formatIsoDateUtc(this.dateMs);
+      this.timeHours = utcMsToLocalSolarHours(this.dateMs, this.centerLon);
+    } else {
+      this.dateMs = localDateAndSolarHoursToUtcMs(this.dateIso, this.timeHours, this.centerLon);
+    }
+    this.applyAtmosphere();
+    this.emitHud(true);
+  }
+
+  public setConstellationsEnabled(enabled: boolean): void {
+    this.constellationsEnabled = enabled;
+    this.constellationGroup.visible = enabled;
+    this.updateConstellationSprites();
+  }
+
   public setTimeSpeed(minutesPerSecond: number): void {
     this.timeSpeed = clamp(minutesPerSecond, 0, 600);
+    if (this.timeSpeed > 0 && this.clockMode === 'realtime') {
+      this.clockMode = 'custom';
+    }
   }
 
   public setWeather(w: WeatherType): void {
@@ -805,7 +986,7 @@ export class TerrainEngine {
     return this.renderer.domElement.toDataURL('image/png');
   }
 
-  // ---- Lighting, Procedural Sky Dome & Weather ----
+  // ---- Lighting, Procedural Sky Dome, Milky Way, Moon, Stars & Constellations ----
 
   private createSkyDome(): THREE.Mesh {
     const geo = new THREE.SphereGeometry(28000, 32, 20);
@@ -823,12 +1004,52 @@ export class TerrainEngine {
       `,
       fragmentShader: `
         uniform vec3 uSunDir;
+        uniform vec3 uMoonDir;
+        uniform float uMoonGlow;
         uniform vec3 uSkyZenith;
         uniform vec3 uSkyHorizon;
         uniform vec3 uSunGlow;
         uniform float uSunDisc;
         uniform float uShaderQuality;
+        uniform mat3 uWorldToGalMat;
+        uniform float uMilkyWayVis;
         varying vec3 vWorldDir;
+
+        float mwHash3(vec3 p) {
+          p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+          p += dot(p, p.yxz + 33.33);
+          return fract((p.x + p.y) * p.z);
+        }
+
+        float mwNoise3(vec3 p) {
+          vec3 i = floor(p);
+          vec3 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float n000 = mwHash3(i + vec3(0.0, 0.0, 0.0));
+          float n100 = mwHash3(i + vec3(1.0, 0.0, 0.0));
+          float n010 = mwHash3(i + vec3(0.0, 1.0, 0.0));
+          float n110 = mwHash3(i + vec3(1.0, 1.0, 0.0));
+          float n001 = mwHash3(i + vec3(0.0, 0.0, 1.0));
+          float n101 = mwHash3(i + vec3(1.0, 0.0, 1.0));
+          float n011 = mwHash3(i + vec3(0.0, 1.0, 1.0));
+          float n111 = mwHash3(i + vec3(1.0, 1.0, 1.0));
+          float nx00 = mix(n000, n100, f.x);
+          float nx10 = mix(n010, n110, f.x);
+          float nx01 = mix(n001, n101, f.x);
+          float nx11 = mix(n011, n111, f.x);
+          float nxy0 = mix(nx00, nx10, f.y);
+          float nxy1 = mix(nx01, nx11, f.y);
+          return mix(nxy0, nxy1, f.z);
+        }
+
+        float mwFbm(vec3 p) {
+          float v = mwNoise3(p) * 0.58;
+          v += mwNoise3(p * 2.17 + vec3(7.3, -4.1, 3.7)) * 0.28;
+          if (uShaderQuality > 1.5) {
+            v += mwNoise3(p * 4.71 + vec3(-11.2, 5.9, 8.4)) * 0.14;
+          }
+          return v;
+        }
 
         void main() {
           vec3 dir = normalize(vWorldDir);
@@ -857,11 +1078,50 @@ export class TerrainEngine {
             col += vec3(0.18, 0.07, 0.14) * pow(antiSun, 2.0) * horizonBand * twi;
           }
 
-          // Solar aureole & sun disc (never stars or clouds)
+          // Solar aureole & sun disc
           if (uSunDisc > 0.01) {
             float aureole = pow(sunDot, 56.0) * 0.55 * uSunDisc;
             float disc = smoothstep(0.99935, 0.99972, sunDot) * 2.6 * uSunDisc;
             col += uSunGlow * (aureole + disc);
+          }
+
+          // Subtle lunar atmospheric halo above the horizon
+          if (uMoonGlow > 0.01 && elev > -0.02) {
+            float moonDot = max(dot(dir, normalize(uMoonDir)), 0.0);
+            float moonHalo = pow(moonDot, 34.0) * 0.32 * uMoonGlow * smoothstep(-0.02, 0.05, elev);
+            col += vec3(0.68, 0.78, 0.98) * moonHalo;
+          }
+
+          // Procedural Galactic Milky Way band + Great Rift dust lanes above horizon
+          if (uMilkyWayVis > 0.01 && elev > 0.0) {
+            vec3 gal = normalize(uWorldToGalMat * dir);
+            float galLat = abs(gal.z);
+            float band = exp(-galLat * galLat * 26.0);
+            float coreBulge = pow(max(gal.x, 0.0) * 0.5 + 0.5, 2.6) * exp(-galLat * galLat * 9.0);
+            float mwMask = (band * 0.78 + coreBulge * 0.55) * smoothstep(0.0, 0.08, elev);
+
+            if (mwMask > 0.01) {
+              float starCloud = uShaderQuality > 0.5
+                ? mwFbm(gal * 5.2)
+                : mwNoise3(gal * 4.5);
+              float dustLane = uShaderQuality > 0.5
+                ? smoothstep(0.32, 0.68, mwNoise3(gal * 9.5 + vec3(3.1, 1.4, -2.2)))
+                : 0.5;
+              float riftCenter = exp(-pow(gal.z / 0.045, 2.0)) * (0.45 + 0.55 * max(gal.x, 0.0));
+              float absorption = 1.0 - riftCenter * (0.35 + 0.55 * dustLane);
+
+              float moonWash = 1.0;
+              if (uMoonGlow > 0.01) {
+                float mDot = max(dot(dir, normalize(uMoonDir)), 0.0);
+                moonWash = 1.0 - smoothstep(0.86, 1.0, mDot) * uMoonGlow * 0.72;
+              }
+
+              vec3 armColor = vec3(0.16, 0.23, 0.38);
+              vec3 coreColor = vec3(0.42, 0.34, 0.28);
+              vec3 mwColor = mix(armColor, coreColor, clamp(coreBulge * 1.3, 0.0, 1.0));
+              float intensity = mwMask * (0.45 + 0.95 * starCloud) * absorption * moonWash * uMilkyWayVis;
+              col += mwColor * intensity * 0.38;
+            }
           }
 
           gl_FragColor = vec4(col, 1.0);
@@ -876,20 +1136,339 @@ export class TerrainEngine {
     return mesh;
   }
 
-  private applyAtmosphere(): void {
-    const atm = computeAtmosphereState(this.timeHours, this.weather);
-    const bg = this.scene.background as THREE.Color;
+  private createMoonMesh(): THREE.Mesh {
+    const geo = new THREE.PlaneGeometry(1, 1);
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.moonUniforms,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      vertexShader: `
+        uniform vec3 uMoonDir;
+        uniform float uMoonSize;
+        varying vec2 vDiscUv;
+        void main() {
+          vDiscUv = position.xy * 2.0;
+          vec4 mvCenter = modelViewMatrix * vec4(uMoonDir * 27000.0, 1.0);
+          mvCenter.xy += position.xy * uMoonSize;
+          gl_Position = projectionMatrix * mvCenter;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunDir;
+        uniform vec3 uMoonDir;
+        uniform float uMoonExtinction;
+        uniform float uMoonIllum;
+        uniform float uMoonVis;
+        varying vec2 vDiscUv;
 
+        float lunarHash(vec3 p) {
+          p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+          p += dot(p, p.yxz + 33.33);
+          return fract((p.x + p.y) * p.z);
+        }
+
+        float lunarNoise(vec3 p) {
+          vec3 i = floor(p);
+          vec3 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = lunarHash(i);
+          float b = lunarHash(i + vec3(1.0, 0.0, 0.0));
+          float c = lunarHash(i + vec3(0.0, 1.0, 0.0));
+          float d = lunarHash(i + vec3(1.0, 1.0, 0.0));
+          float e = lunarHash(i + vec3(0.0, 0.0, 1.0));
+          float g = lunarHash(i + vec3(1.0, 0.0, 1.0));
+          float h = lunarHash(i + vec3(0.0, 1.0, 1.0));
+          float k = lunarHash(i + vec3(1.0, 1.0, 1.0));
+          return mix(
+            mix(mix(a, b, f.x), mix(c, d, f.x), f.y),
+            mix(mix(e, g, f.x), mix(h, k, f.x), f.y),
+            f.z
+          );
+        }
+
+        void main() {
+          float r2 = dot(vDiscUv, vDiscUv);
+          if (r2 > 1.0) discard;
+          vec3 mDir = normalize(uMoonDir);
+          if (mDir.y <= -0.015 || uMoonExtinction <= 0.005 || uMoonVis <= 0.01) discard;
+
+          float z = sqrt(1.0 - r2);
+          vec3 forward = -mDir;
+          vec3 refUp = abs(forward.y) > 0.96 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+          vec3 right = normalize(cross(refUp, forward));
+          vec3 up = cross(forward, right);
+
+          vec3 sphereN = normalize(right * vDiscUv.x + up * vDiscUv.y + forward * z);
+
+          // Procedural lunar maria & highland albedo
+          float maria = lunarNoise(sphereN * 3.2) * 0.65 + lunarNoise(sphereN * 7.8) * 0.35;
+          float craters = lunarNoise(sphereN * 18.0);
+          float albedo = mix(0.46, 0.92, smoothstep(0.32, 0.68, maria)) * (0.90 + 0.16 * craters);
+
+          // Physical 3D solar illumination across lunar sphere
+          float ndl = max(dot(sphereN, normalize(uSunDir)), 0.0);
+          float lit = smoothstep(0.0, 0.08, ndl) * (0.28 + 0.72 * pow(ndl, 0.65));
+          float earthshine = 0.045 * (1.0 - uMoonIllum);
+          float limb = mix(0.76, 1.0, sqrt(z));
+          float edgeAA = smoothstep(1.0, 0.92, sqrt(r2));
+
+          // Warm horizon reddening at low altitude
+          float lowAlt = 1.0 - smoothstep(0.0, 0.22, mDir.y);
+          vec3 lunarTint = mix(vec3(0.96, 0.95, 0.92), vec3(1.0, 0.76, 0.56), lowAlt * 0.65);
+
+          vec3 color = lunarTint * albedo * (lit * 1.45 + earthshine) * limb;
+          float alpha = edgeAA * uMoonExtinction * uMoonVis;
+
+          gl_FragColor = vec4(color, alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -8;
+    return mesh;
+  }
+
+  private createStarField(
+    catalog: ReturnType<typeof buildStarCatalogBuffers>,
+    maxStars: number
+  ): THREE.Points {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(catalog.positions, 3));
+    geo.setAttribute('aColor', new THREE.BufferAttribute(catalog.colors, 3));
+    geo.setAttribute('aMag', new THREE.BufferAttribute(catalog.mags, 1));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(catalog.seeds, 1));
+    geo.setDrawRange(0, maxStars);
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.starUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      fog: false,
+      vertexShader: `
+        attribute vec3 aColor;
+        attribute float aMag;
+        attribute float aSeed;
+        uniform float uTime;
+        uniform float uStarVis;
+        uniform float uPixelRatio;
+        uniform float uShaderQuality;
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          vec3 worldDir = normalize((modelMatrix * vec4(position, 0.0)).xyz);
+          if (worldDir.y <= 0.002 || uStarVis <= 0.005) {
+            vAlpha = 0.0;
+            vColor = aColor;
+            gl_PointSize = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+
+          float extinction = smoothstep(0.002, 0.14, worldDir.y);
+          float flux = clamp(pow(10.0, -0.34 * (aMag - 1.2)), 0.08, 1.65);
+
+          float twinkle = 1.0;
+          if (uShaderQuality > 0.5) {
+            float rate = 2.4 + fract(aSeed) * 2.6;
+            float airDepth = 1.0 - worldDir.y * 0.55;
+            twinkle = 1.0 + 0.18 * airDepth * sin(uTime * rate + aSeed * 19.0);
+          }
+
+          vColor = aColor;
+          vAlpha = flux * extinction * twinkle * uStarVis;
+
+          float basePx = clamp(3.75 - aMag * 0.48, 1.35, 6.4);
+          gl_PointSize = basePx * uPixelRatio;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          if (vAlpha <= 0.003) discard;
+          vec2 c = gl_PointCoord * 2.0 - 1.0;
+          float r2 = dot(c, c);
+          if (r2 > 1.0) discard;
+          float profile = exp(-r2 * 4.8) + 0.45 * exp(-r2 * 16.0);
+          gl_FragColor = vec4(vColor * profile * vAlpha, profile * vAlpha);
+        }
+      `,
+    });
+
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    pts.renderOrder = -7;
+    return pts;
+  }
+
+  private createConstellations(catalog: ReturnType<typeof buildStarCatalogBuffers>): {
+    group: THREE.Group;
+    lines: THREE.LineSegments;
+    sprites: Array<{ sprite: THREE.Sprite; eqjDir: [number, number, number] }>;
+  } {
+    const group = new THREE.Group();
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(catalog.constellationPositions, 3));
+    const lineMat = new THREE.ShaderMaterial({
+      uniforms: this.constellationUniforms,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      vertexShader: `
+        varying float vWorldY;
+        void main() {
+          vec3 worldDir = normalize((modelMatrix * vec4(position, 0.0)).xyz);
+          vWorldY = worldDir.y;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uStarVis;
+        uniform vec3 uLineColor;
+        varying float vWorldY;
+        void main() {
+          float horMask = smoothstep(0.005, 0.09, vWorldY);
+          float alpha = horMask * uStarVis * 0.42;
+          if (alpha <= 0.01) discard;
+          gl_FragColor = vec4(uLineColor, alpha);
+        }
+      `,
+    });
+    const lines = new THREE.LineSegments(geo, lineMat);
+    lines.frustumCulled = false;
+    lines.renderOrder = -6;
+    group.add(lines);
+
+    const sprites: Array<{ sprite: THREE.Sprite; eqjDir: [number, number, number] }> = [];
+    for (const label of catalog.constellationLabels) {
+      const sprite = this.createConstellationLabelSprite(label);
+      sprite.renderOrder = -5;
+      group.add(sprite);
+      sprites.push({ sprite, eqjDir: label.eqjDir });
+    }
+
+    return { group, lines, sprites };
+  }
+
+  private createConstellationLabelSprite(label: BuiltConstellationLabel): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, 256, 64);
+    ctx.font = '600 24px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(2, 6, 18, 0.9)';
+    ctx.shadowBlur = 6;
+    ctx.fillStyle = 'rgba(176, 214, 255, 0.92)';
+    ctx.fillText(label.name.toUpperCase(), 128, 32);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      opacity: 0.78,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.position.set(
+      label.eqjDir[0] * 26000,
+      label.eqjDir[1] * 26000,
+      label.eqjDir[2] * 26000
+    );
+    sprite.scale.set(2900, 725, 1);
+    return sprite;
+  }
+
+  private updateConstellationSprites(): void {
+    if (!this.constellationsEnabled || this.atmState.starVisibility <= 0.05) {
+      for (let i = 0; i < this.constellationSprites.length; i++) {
+        this.constellationSprites[i].sprite.visible = false;
+      }
+      return;
+    }
+    const m = this.atmState.eqjToWorldMat3;
+    const vis = this.atmState.starVisibility;
+    for (let i = 0; i < this.constellationSprites.length; i++) {
+      const entry = this.constellationSprites[i];
+      const wy = m[3] * entry.eqjDir[0] + m[4] * entry.eqjDir[1] + m[5] * entry.eqjDir[2];
+      if (wy > 0.06) {
+        entry.sprite.visible = true;
+        const horFade = clamp((wy - 0.06) / 0.14, 0, 1);
+        (entry.sprite.material as THREE.SpriteMaterial).opacity = 0.75 * vis * horFade;
+      } else {
+        entry.sprite.visible = false;
+      }
+    }
+  }
+
+  private applyAtmosphere(): void {
+    const atm = computeAtmosphereState(
+      {
+        dateMs: this.dateMs,
+        lat: this.centerLat,
+        lon: this.centerLon,
+        elevationM: Math.max(0, this.player.pos.y - EYE_HEIGHT),
+        weather: this.weather,
+      },
+      this.atmState
+    );
+    this.timeHours = atm.timeHours;
+
+    const bg = this.scene.background as THREE.Color;
     bg.setRGB(atm.fogColor[0], atm.fogColor[1], atm.fogColor[2]);
     this.fog.color.copy(bg);
     this.fog.density = atm.fogDensity;
     this.renderer.toneMappingExposure = atm.exposure;
 
     this.skyUniforms.uSunDir.value.set(atm.sunDir[0], atm.sunDir[1], atm.sunDir[2]).normalize();
+    this.skyUniforms.uMoonDir.value.set(atm.moonDir[0], atm.moonDir[1], atm.moonDir[2]).normalize();
+    const moonClear = this.weather === 'clear' ? 1.0 : this.weather === 'overcast' ? 0.25 : 0.12;
+    const moonGlow = atm.moonIllumination * atm.moonExtinction * moonClear;
+    this.skyUniforms.uMoonGlow.value = moonGlow;
     this.skyUniforms.uSkyZenith.value.setRGB(atm.skyZenith[0], atm.skyZenith[1], atm.skyZenith[2]);
     this.skyUniforms.uSkyHorizon.value.setRGB(atm.skyHorizon[0], atm.skyHorizon[1], atm.skyHorizon[2]);
     this.skyUniforms.uSunGlow.value.setRGB(atm.sunGlowColor[0], atm.sunGlowColor[1], atm.sunGlowColor[2]);
     this.skyUniforms.uSunDisc.value = atm.sunDiscIntensity;
+    this.skyUniforms.uMilkyWayVis.value = atm.milkyWayVisibility;
+
+    const g = atm.worldToGalacticMat3;
+    this.skyUniforms.uWorldToGalMat.value.set(
+      g[0], g[1], g[2],
+      g[3], g[4], g[5],
+      g[6], g[7], g[8]
+    );
+
+    const m = atm.eqjToWorldMat3;
+    this.equatorialFrameGroup.matrix.set(
+      m[0], m[1], m[2], 0,
+      m[3], m[4], m[5], 0,
+      m[6], m[7], m[8], 0,
+      0,    0,    0,    1
+    );
+    this.equatorialFrameGroup.matrixWorldNeedsUpdate = true;
+
+    this.moonUniforms.uMoonExtinction.value = atm.moonExtinction;
+    this.moonUniforms.uMoonIllum.value = atm.moonIllumination;
+    this.moonUniforms.uMoonVis.value = moonClear;
+    this.moonMesh.visible = atm.moonElevationDeg > -1.0 && moonClear > 0.05;
+
+    this.starUniforms.uStarVis.value = atm.starVisibility;
+    this.starPoints.visible = atm.starVisibility > 0.005;
+    this.constellationUniforms.uStarVis.value = atm.starVisibility;
+    this.updateConstellationSprites();
 
     this._lightDir.set(atm.lightDir[0], atm.lightDir[1], atm.lightDir[2]).normalize();
     this.foliageUniforms.uSunDir.value.copy(this.skyUniforms.uSunDir.value);
@@ -900,7 +1479,7 @@ export class TerrainEngine {
     this.hemiLight.color.setRGB(atm.hemiSkyColor[0], atm.hemiSkyColor[1], atm.hemiSkyColor[2]);
     this.hemiLight.groundColor.setRGB(atm.hemiGroundColor[0], atm.hemiGroundColor[1], atm.hemiGroundColor[2]);
     this.hemiLight.intensity = atm.hemiIntensity;
-    this.fillLight.intensity = atm.isNight ? 0.14 : 0.28;
+    this.fillLight.intensity = atm.isNight ? 0.12 : 0.28;
 
     this.updateSunShadowFrustum();
   }
@@ -2146,6 +2725,14 @@ export class TerrainEngine {
     this.clearVegetationPatches();
     this.centerLat = lat;
     this.centerLon = lon;
+    if (this.clockMode === 'realtime') {
+      this.dateMs = Date.now();
+      this.dateIso = formatIsoDateUtc(this.dateMs);
+      this.timeHours = utcMsToLocalSolarHours(this.dateMs, lon);
+    } else {
+      this.dateMs = localDateAndSolarHoursToUtcMs(this.dateIso, this.timeHours, lon);
+    }
+    this.applyAtmosphere();
 
     const { fx, fy, mpp, cs } = latLonToTileFloat(lat, lon);
     this.tx0 = Math.floor(fx);
@@ -2227,8 +2814,15 @@ export class TerrainEngine {
     this.lastTime = now;
 
     this.foliageUniforms.uTime.value = now * 0.001;
-    if (this.timeSpeed > 0) {
-      this.timeHours = advanceTimeOfDay(this.timeHours, dt, this.timeSpeed);
+    this.starUniforms.uTime.value = now * 0.001;
+
+    if (this.clockMode === 'realtime') {
+      this.dateMs = Date.now();
+      this.dateIso = formatIsoDateUtc(this.dateMs);
+      this.applyAtmosphere();
+    } else if (this.timeSpeed > 0) {
+      this.dateMs += dt * this.timeSpeed * 60_000;
+      this.dateIso = formatIsoDateUtc(this.dateMs);
       this.applyAtmosphere();
     }
 
@@ -2282,7 +2876,7 @@ export class TerrainEngine {
 
       this.camera.position.copy(this.player.pos);
       this.camera.rotation.set(this.player.pitch, this.player.yaw, 0);
-      this.skyMesh.position.copy(this.player.pos);
+      this.celestialGroup.position.copy(this.player.pos);
       if (!this.isSoftwareGl && this.shadowsEnabled) {
         this.updateSunShadowFrustum();
       }
@@ -2326,6 +2920,12 @@ export class TerrainEngine {
       osmQueue: this.osmQ.length,
       vegCount: this.totalVegCount,
       timeHours: this.timeHours,
+      dateIso: this.dateIso,
+      clockMode: this.clockMode,
+      moonPhaseName: this.atmState.moonPhaseName,
+      moonIllumination: this.atmState.moonIllumination,
+      moonAltitudeDeg: this.atmState.moonElevationDeg,
+      lstHours: this.atmState.lstHours,
       status: this.statusText,
       ready: this.ready,
       pointerLocked: this.pointerLocked,
@@ -2348,6 +2948,17 @@ export class TerrainEngine {
     this.noiseTex.dispose();
     this.skyMesh.geometry.dispose();
     (this.skyMesh.material as THREE.ShaderMaterial).dispose();
+    this.moonMesh.geometry.dispose();
+    (this.moonMesh.material as THREE.ShaderMaterial).dispose();
+    this.starPoints.geometry.dispose();
+    (this.starPoints.material as THREE.ShaderMaterial).dispose();
+    this.constellationLines.geometry.dispose();
+    (this.constellationLines.material as THREE.ShaderMaterial).dispose();
+    for (const s of this.constellationSprites) {
+      const mat = s.sprite.material as THREE.SpriteMaterial;
+      mat.map?.dispose();
+      mat.dispose();
+    }
     if (this.particleSystem) {
       this.particleSystem.geometry.dispose();
       const oldMat = this.particleSystem.material as THREE.PointsMaterial;

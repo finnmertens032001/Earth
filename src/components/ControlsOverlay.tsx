@@ -1,15 +1,19 @@
 import React, { useState } from 'react';
 import {
+  Calendar,
   Camera,
   ChevronDown,
   ChevronUp,
+  Clock,
   Compass,
   Feather,
   Footprints,
   HelpCircle,
   MapPin,
+  Moon,
   Mountain,
   Sliders,
+  Sparkles,
   Sun,
   Trees,
   Volume2,
@@ -20,6 +24,7 @@ import { formatSolarTime, QUALITY_PRESETS } from '../terrain/atmosphere';
 import type {
   HudSnapshot,
   QualityPresetId,
+  SkyClockMode,
   TimePresetId,
   WeatherType,
 } from '../terrain/TerrainEngine';
@@ -56,7 +61,10 @@ interface ControlsOverlayProps {
   canyonCarve: number;
   osmEnabled: boolean;
   timeHours: number;
+  dateIso: string;
+  clockMode: SkyClockMode;
   timeSpeed: number;
+  constellationsEnabled: boolean;
   weather: WeatherType;
   audioEnabled: boolean;
   showHelp: boolean;
@@ -74,7 +82,10 @@ interface ControlsOverlayProps {
   onOsmToggle: (val: boolean) => void;
   onTimeHoursChange: (hours: number) => void;
   onTimePresetChange: (preset: TimePresetId) => void;
+  onDateIsoChange: (dateIso: string) => void;
+  onClockModeToggle: () => void;
   onTimeSpeedChange: (speed: number) => void;
+  onConstellationsToggle: (enabled: boolean) => void;
   onWeatherChange: (val: WeatherType) => void;
   onAudioToggle: () => void;
   onFlyToggle: () => void;
@@ -95,7 +106,10 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   canyonCarve,
   osmEnabled,
   timeHours,
+  dateIso,
+  clockMode,
   timeSpeed,
+  constellationsEnabled,
   weather,
   audioEnabled,
   showHelp,
@@ -113,7 +127,10 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   onOsmToggle,
   onTimeHoursChange,
   onTimePresetChange,
+  onDateIsoChange,
+  onClockModeToggle,
   onTimeSpeedChange,
+  onConstellationsToggle,
   onWeatherChange,
   onAudioToggle,
   onFlyToggle,
@@ -486,7 +503,23 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                     <div>
                       <div className="mb-1 flex items-center justify-between text-xs">
                         <label htmlFor="solar-time" className="font-medium text-slate-300">Solar Time</label>
-                        <span className="font-mono tabular-nums text-amber-300">{formatSolarTime(timeHours)}</span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono tabular-nums text-amber-300">{formatSolarTime(timeHours)}</span>
+                          <button
+                            type="button"
+                            data-testid="live-clock-toggle"
+                            onClick={onClockModeToggle}
+                            className={`flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                              clockMode === 'realtime'
+                                ? 'border-emerald-500/60 bg-emerald-600/30 text-emerald-200'
+                                : 'border-white/10 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                            }`}
+                            title="Sync sky ephemeris with live real-time UTC clock"
+                          >
+                            <Clock className="h-3 w-3" />
+                            <span>{clockMode === 'realtime' ? 'Live Clock' : 'Real-Time'}</span>
+                          </button>
+                        </div>
                       </div>
                       <input
                         id="solar-time"
@@ -517,6 +550,31 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                           {t.label}
                         </button>
                       ))}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+                      <label htmlFor="sky-date" className="flex items-center gap-1.5 text-xs text-slate-300">
+                        <Calendar className="h-3.5 w-3.5 text-slate-400" />
+                        <span>Date</span>
+                        <input
+                          id="sky-date"
+                          type="date"
+                          value={dateIso}
+                          onChange={(e) => onDateIsoChange(e.target.value)}
+                          className="rounded-lg border border-white/12 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white focus:border-emerald-500 focus:outline-none"
+                        />
+                      </label>
+
+                      <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-200">
+                        <input
+                          id="constellations-toggle"
+                          type="checkbox"
+                          checked={constellationsEnabled}
+                          onChange={(e) => onConstellationsToggle(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded accent-sky-400"
+                        />
+                        <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                        <span>Constellations</span>
+                      </label>
                     </div>
                   </div>
 
@@ -586,6 +644,24 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                             {w.label}
                           </button>
                         ))}
+                      </div>
+                    </div>
+
+                    <div
+                      data-testid="astro-readout"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/4 px-3 py-1.5 text-[11px] text-slate-300"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <Moon className="h-3.5 w-3.5 text-amber-200" />
+                        <span>
+                          {hud.moonPhaseName} · {Math.round(hud.moonIllumination * 100)}%
+                        </span>
+                        <span className="font-mono text-slate-400">
+                          (Alt {Math.round(hud.moonAltitudeDeg)}°)
+                        </span>
+                      </div>
+                      <div className="font-mono tabular-nums text-sky-300">
+                        LST {formatSolarTime(hud.lstHours)}
                       </div>
                     </div>
                   </div>
