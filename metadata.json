@@ -1,0 +1,6 @@
+{
+  "name": "Real Terrain Walker 1:1 Explorer",
+  "description": "Explore any real-world location on Earth in 1:1 scale with procedural realistic vegetation, weather, time of day, audio ambience, and OSM 3D structures.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
