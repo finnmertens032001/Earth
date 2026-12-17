@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Calendar,
   Camera,
@@ -215,16 +215,12 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   const [presetsOpen, setPresetsOpen] = useState(false);
   const [obsLatDraft, setObsLatDraft] = useState(() => hud.lat.toFixed(4));
   const [obsLonDraft, setObsLonDraft] = useState(() => hud.lon.toFixed(4));
+  const prevHudCoordsRef = useRef({ lat: hud.lat, lon: hud.lon });
 
   useEffect(() => {
-    const parsedLat = Number(obsLatDraft);
-    const parsedLon = Number(obsLonDraft);
-    if (
-      !Number.isFinite(parsedLat) ||
-      !Number.isFinite(parsedLon) ||
-      Math.abs(parsedLat - hud.lat) > 0.02 ||
-      Math.abs(parsedLon - hud.lon) > 0.02
-    ) {
+    const prev = prevHudCoordsRef.current;
+    if (Math.abs(prev.lat - hud.lat) > 0.02 || Math.abs(prev.lon - hud.lon) > 0.02) {
+      prevHudCoordsRef.current = { lat: hud.lat, lon: hud.lon };
       setObsLatDraft(hud.lat.toFixed(4));
       setObsLonDraft(hud.lon.toFixed(4));
     }

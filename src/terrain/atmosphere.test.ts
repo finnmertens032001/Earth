@@ -385,7 +385,7 @@ test('computeCloudWindVector and computeCloudLightingState respond physically to
   const fmLight = computeCloudLightingState(fullMoonNight, true);
 
   assert.ok(noonLight.primaryLightIntensity > 1.5);
-  assert.ok(noonLight.groundShadowStrength > 0.2);
+  assert.ok(noonLight.groundShadowStrength > 0.7, 'Sunny skies allow rich cloud shadows underneath clouds');
   assert.ok(sunsetLight.primaryLightColor[0] > sunsetLight.primaryLightColor[2], 'Sunset clouds scatter warm amber/red');
   assert.ok(sunsetLight.godRayStrength > 0.1, 'Low Sun enables crepuscular god rays');
 
@@ -396,6 +396,8 @@ test('computeCloudWindVector and computeCloudLightingState respond physically to
 
   assert.ok(CLOUD_QUALITY_PRESETS.low.resolutionScale < CLOUD_QUALITY_PRESETS.balanced.resolutionScale);
   assert.ok(CLOUD_QUALITY_PRESETS.balanced.resolutionScale < CLOUD_QUALITY_PRESETS.high.resolutionScale);
+  assert.ok(CLOUD_QUALITY_PRESETS.low.shadowMapRes < CLOUD_QUALITY_PRESETS.balanced.shadowMapRes);
+  assert.ok(CLOUD_QUALITY_PRESETS.balanced.shadowMapRes <= CLOUD_QUALITY_PRESETS.high.shadowMapRes);
   assert.ok(CLOUD_REGIME_PRESETS.alpine_sea.cloudTypeRatio < CLOUD_REGIME_PRESETS.cumulus.cloudTypeRatio);
 });
 

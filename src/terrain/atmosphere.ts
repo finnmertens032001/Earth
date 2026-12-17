@@ -1160,6 +1160,8 @@ export interface CloudQualityConfig {
   lightSteps: number;
   detailStrength: number;
   godRaysEnabled: boolean;
+  shadowMapRes: number;
+  shadowSteps: number;
 }
 
 export const CLOUD_QUALITY_PRESETS: Record<CloudQualityId, CloudQualityConfig> = {
@@ -1172,6 +1174,8 @@ export const CLOUD_QUALITY_PRESETS: Record<CloudQualityId, CloudQualityConfig> =
     lightSteps: 3,
     detailStrength: 0.55,
     godRaysEnabled: false,
+    shadowMapRes: 192,
+    shadowSteps: 5,
   },
   balanced: {
     id: 'balanced',
@@ -1182,6 +1186,8 @@ export const CLOUD_QUALITY_PRESETS: Record<CloudQualityId, CloudQualityConfig> =
     lightSteps: 4,
     detailStrength: 0.9,
     godRaysEnabled: true,
+    shadowMapRes: 320,
+    shadowSteps: 6,
   },
   high: {
     id: 'high',
@@ -1192,6 +1198,8 @@ export const CLOUD_QUALITY_PRESETS: Record<CloudQualityId, CloudQualityConfig> =
     lightSteps: 6,
     detailStrength: 1.0,
     godRaysEnabled: true,
+    shadowMapRes: 448,
+    shadowSteps: 8,
   },
 };
 
@@ -1488,20 +1496,21 @@ export function computeCloudLightingState(
         atm.moonLightColor[2] * (0.25 + moonCloudIntensity),
       ];
 
+  const lowSunShafts =
+    smoothstep(-2.5, 4.5, sunRelHorizon) * (1.0 - 0.42 * smoothstep(22.0, 62.0, sunRelHorizon));
   const godRayStrength =
-    godRaysEnabled && sunRelHorizon > -3.0
+    godRaysEnabled && sunRelHorizon > -2.5
       ? clamp(
-          (0.32 + 0.68 * twilightBand + 0.35 * smoothstep(2.0, 28.0, sunRelHorizon)) *
-            (1.0 - 0.55 * smoothstep(32.0, 68.0, sunRelHorizon)) *
-            (0.2 + 0.8 * atm.sunDirectVisibility),
+          (0.28 + 0.72 * twilightBand + 0.48 * lowSunShafts) *
+            (0.22 + 0.78 * atm.sunDirectVisibility),
           0,
-          1.15
+          1.05
         )
       : 0;
 
   const groundShadowStrength =
-    !atm.isNight && sunRelHorizon > 2.0
-      ? clamp(smoothstep(2.0, 18.0, sunRelHorizon) * atm.sunDirectVisibility * 0.58, 0, 0.62)
+    !atm.isNight && sunRelHorizon > 1.2
+      ? clamp(smoothstep(1.2, 14.0, sunRelHorizon) * atm.sunDirectVisibility * 0.90, 0, 0.92)
       : 0;
 
   return {

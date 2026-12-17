@@ -262,7 +262,6 @@ export class TerrainEngine {
   private isSoftwareGl: boolean;
 
   // Terrain & streaming state
-  private mpp = 1;
   private cs = 1;
   private tx0 = 0;
   private ty0 = 0;
@@ -331,12 +330,17 @@ export class TerrainEngine {
   private cloudWeatherTex: THREE.DataTexture;
   private sceneRT: THREE.WebGLRenderTarget;
   private cloudRT: THREE.WebGLRenderTarget;
+  private cloudShadowRT: THREE.WebGLRenderTarget;
   private postQuadGeo: THREE.PlaneGeometry;
   private postCamera: THREE.OrthographicCamera;
   private cloudScene: THREE.Scene;
+  private cloudShadowScene: THREE.Scene;
   private compositeScene: THREE.Scene;
   private cloudMaterial: THREE.ShaderMaterial;
+  private cloudShadowMaterial: THREE.ShaderMaterial;
   private compositeMaterial: THREE.ShaderMaterial;
+  private cloudShadowDirty = true;
+  private shadowFrameCounter = 0;
   private cloudUniforms: {
     tSceneDepth: { value: THREE.DepthTexture };
     uShapeTex: { value: THREE.Data3DTexture };
@@ -376,6 +380,24 @@ export class TerrainEngine {
     uHorizonColor: { value: THREE.Color };
     uCirrusColor: { value: THREE.Color };
     uFogDensity: { value: number };
+  };
+  private cloudShadowUniforms: {
+    uShapeTex: { value: THREE.Data3DTexture };
+    uWeatherTex: { value: THREE.DataTexture };
+    uCloudBaseY: { value: number };
+    uCloudTopY: { value: number };
+    uWindOffset: { value: THREE.Vector2 };
+    uWindShear: { value: THREE.Vector2 };
+    uEvolTime: { value: number };
+    uCloudCover: { value: number };
+    uDensityMult: { value: number };
+    uTowerBias: { value: number };
+    uAnvilSpread: { value: number };
+    uCloudTypeRatio: { value: number };
+    uLightDir: { value: THREE.Vector3 };
+    uShadowCenterXZ: { value: THREE.Vector2 };
+    uShadowSpanM: { value: number };
+    uShadowSteps: { value: number };
   };
   private compositeUniforms: {
     tSceneColor: { value: THREE.Texture };
@@ -418,11 +440,13 @@ export class TerrainEngine {
     uMoonDir: { value: THREE.Vector3 };
     uMoonLightColor: { value: THREE.Color };
     uMoonLightFactor: { value: number };
-    uCloudWeatherTex: { value: THREE.DataTexture };
-    uCloudWindOffset: { value: THREE.Vector2 };
+    uCloudShadowMap: { value: THREE.Texture };
+    uShadowCenterXZ: { value: THREE.Vector2 };
+    uShadowSpanM: { value: number };
     uCloudCover: { value: number };
     uCloudShadowStrength: { value: number };
     uCloudBaseY: { value: number };
+    uCloudTopY: { value: number };
   };
 
   // Realistic multi-species spatial-patch vegetation system (frustum-culled & incremental)
@@ -445,6 +469,13 @@ export class TerrainEngine {
     uSunDir: { value: new THREE.Vector3(0.4, 0.8, 0.3).normalize() },
     uSunGlow: { value: new THREE.Color(0xfff1d6) },
     uShaderQuality: { value: 1 },
+    uCloudShadowMap: { value: null },
+    uShadowCenterXZ: { value: new THREE.Vector2(0, 0) },
+    uShadowSpanM: { value: 9000 },
+    uCloudBaseY: { value: 1400 },
+    uCloudTopY: { value: 2600 },
+    uCloudCover: { value: 0.42 },
+    uCloudShadowStrength: { value: 0 },
   };
   private totalVegCount = 0;
   private lastVegScanPos: [number, number] = [1e9, 1e9];
@@ -456,7 +487,6 @@ export class TerrainEngine {
   // Audio ambience
   private audioCtx: AudioContext | null = null;
   private audioGain: GainNode | null = null;
-  private audioEnabled = false;
 
   // Loop & scratch objects (zero-GC in render loop)
   private disposed = false;
@@ -468,7 +498,6 @@ export class TerrainEngine {
   private readonly _quat = new THREE.Quaternion();
   private readonly _euler = new THREE.Euler();
   private readonly _scale = new THREE.Vector3();
-  private readonly _color = new THREE.Color();
   private readonly _lightDir = new THREE.Vector3(0.4, 0.8, 0.3).normalize();
   private readonly _sunProj = new THREE.Vector3();
 
@@ -529,7 +558,7 @@ export class TerrainEngine {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.shadowsEnabled;
-    this.renderer.shadowMap.type = preset.softShadows ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.domElement.className = 'w-full h-full block cursor-crosshair outline-none';
     this.renderer.domElement.setAttribute('data-testid', 'terrain-canvas');
     this.container.appendChild(this.renderer.domElement);
@@ -701,6 +730,14 @@ export class TerrainEngine {
 
     const cloudQCfg = CLOUD_QUALITY_PRESETS[this.cloudQuality];
     const regimeCfg = CLOUD_REGIME_PRESETS[this.cloudRegime];
+    this.cloudShadowRT = new THREE.WebGLRenderTarget(cloudQCfg.shadowMapRes, cloudQCfg.shadowMapRes, {
+      type: THREE.UnsignedByteType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+    });
+    this.cloudShadowRT.texture.generateMipmaps = false;
+
     this.cloudUniforms = {
       tSceneDepth: { value: this.sceneRT.depthTexture },
       uShapeTex: { value: this.cloudShapeTex },
@@ -742,6 +779,25 @@ export class TerrainEngine {
       uFogDensity: { value: 0.00014 },
     };
 
+    this.cloudShadowUniforms = {
+      uShapeTex: this.cloudUniforms.uShapeTex,
+      uWeatherTex: this.cloudUniforms.uWeatherTex,
+      uCloudBaseY: this.cloudUniforms.uCloudBaseY,
+      uCloudTopY: this.cloudUniforms.uCloudTopY,
+      uWindOffset: this.cloudUniforms.uWindOffset,
+      uWindShear: this.cloudUniforms.uWindShear,
+      uEvolTime: this.cloudUniforms.uEvolTime,
+      uCloudCover: this.cloudUniforms.uCloudCover,
+      uDensityMult: this.cloudUniforms.uDensityMult,
+      uTowerBias: this.cloudUniforms.uTowerBias,
+      uAnvilSpread: this.cloudUniforms.uAnvilSpread,
+      uCloudTypeRatio: this.cloudUniforms.uCloudTypeRatio,
+      uLightDir: this.cloudUniforms.uLightDir,
+      uShadowCenterXZ: this.foliageUniforms.uShadowCenterXZ,
+      uShadowSpanM: this.foliageUniforms.uShadowSpanM,
+      uShadowSteps: { value: cloudQCfg.shadowSteps },
+    };
+
     this.compositeUniforms = {
       tSceneColor: { value: this.sceneRT.texture },
       tSceneDepth: { value: this.sceneRT.depthTexture },
@@ -764,6 +820,12 @@ export class TerrainEngine {
     cloudQuad.frustumCulled = false;
     this.cloudScene.add(cloudQuad);
 
+    this.cloudShadowMaterial = this.createCloudShadowMaterial();
+    this.cloudShadowScene = new THREE.Scene();
+    const cloudShadowQuad = new THREE.Mesh(this.postQuadGeo, this.cloudShadowMaterial);
+    cloudShadowQuad.frustumCulled = false;
+    this.cloudShadowScene.add(cloudShadowQuad);
+
     this.compositeMaterial = this.createCloudCompositeMaterial();
     this.compositeScene = new THREE.Scene();
     const compQuad = new THREE.Mesh(this.postQuadGeo, this.compositeMaterial);
@@ -784,6 +846,7 @@ export class TerrainEngine {
     this.noiseTex = new THREE.CanvasTexture(noiseCanvas);
     this.noiseTex.wrapS = this.noiseTex.wrapT = THREE.RepeatWrapping;
     this.noiseUniform = { value: this.noiseTex };
+    this.foliageUniforms.uCloudShadowMap.value = this.cloudShadowRT.texture;
     this.terrainUniforms = {
       noiseTex: this.noiseUniform,
       uShaderQuality: { value: preset.shaderQuality },
@@ -793,11 +856,13 @@ export class TerrainEngine {
       uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
       uMoonLightColor: { value: new THREE.Color(0x8fb0f2) },
       uMoonLightFactor: { value: 0.0 },
-      uCloudWeatherTex: { value: this.cloudWeatherTex },
-      uCloudWindOffset: { value: this.cloudWindOffset },
-      uCloudCover: { value: this.cloudCoverage },
-      uCloudShadowStrength: { value: 0.0 },
-      uCloudBaseY: { value: this.cloudBaseY },
+      uCloudShadowMap: this.foliageUniforms.uCloudShadowMap as { value: THREE.Texture },
+      uShadowCenterXZ: this.foliageUniforms.uShadowCenterXZ,
+      uShadowSpanM: this.foliageUniforms.uShadowSpanM,
+      uCloudCover: this.foliageUniforms.uCloudCover,
+      uCloudShadowStrength: this.foliageUniforms.uCloudShadowStrength,
+      uCloudBaseY: this.foliageUniforms.uCloudBaseY,
+      uCloudTopY: this.foliageUniforms.uCloudTopY,
     };
 
     // Build procedural botanical textures & multi-part vegetation prototypes once
@@ -1068,7 +1133,11 @@ export class TerrainEngine {
       this.dragMoved = false;
       return;
     }
-    this.renderer.domElement.requestPointerLock?.();
+    try {
+      this.renderer.domElement.requestPointerLock?.();
+    } catch {
+      // Browser may reject pointer lock acquisition immediately after exit
+    }
   };
 
   // ---- Public Control API ----
@@ -1168,7 +1237,7 @@ export class TerrainEngine {
   private applyShadowConfig(mapSize: number, softShadows: boolean): void {
     const active = !this.isSoftwareGl && this.shadowsEnabled;
     const prevEnabled = this.renderer.shadowMap.enabled;
-    const nextType = softShadows ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+    const nextType = THREE.PCFShadowMap;
     const typeChanged = this.renderer.shadowMap.type !== nextType;
 
     this.renderer.shadowMap.enabled = active;
@@ -1306,13 +1375,16 @@ export class TerrainEngine {
 
   public setCloudQuality(quality: CloudQualityId): void {
     this.cloudQuality = quality;
+    const qCfg = CLOUD_QUALITY_PRESETS[quality];
+    this.cloudShadowRT.setSize(qCfg.shadowMapRes, qCfg.shadowMapRes);
+    this.cloudShadowUniforms.uShadowSteps.value = qCfg.shadowSteps;
+    this.cloudShadowDirty = true;
     this.applyCloudSettings();
     this.handleResize();
     this.applyAtmosphere();
   }
 
   public setAudioEnabled(enabled: boolean): void {
-    this.audioEnabled = enabled;
     try {
       if (enabled && !this.audioCtx) {
         const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -2220,8 +2292,11 @@ export class TerrainEngine {
     this.cloudUniforms.uMaxSteps.value = qCfg.maxSteps;
     this.cloudUniforms.uLightSteps.value = qCfg.lightSteps;
 
+    this.cloudShadowUniforms.uShadowSteps.value = qCfg.shadowSteps;
     this.terrainUniforms.uCloudCover.value = effectiveCoverage;
     this.terrainUniforms.uCloudBaseY.value = this.cloudBaseY;
+    this.terrainUniforms.uCloudTopY.value = this.cloudTopY;
+    this.cloudShadowDirty = true;
   }
 
   private applyCloudAtmosphere(): void {
@@ -2272,7 +2347,7 @@ export class TerrainEngine {
 
     const effectiveCover = this.cloudUniforms.uCloudCover.value;
     this.terrainUniforms.uCloudShadowStrength.value =
-      cl.groundShadowStrength * clamp(effectiveCover * 1.15, 0, 1);
+      effectiveCover > 0.005 ? cl.groundShadowStrength : 0;
   }
 
   private createCloudRaymarchMaterial(): THREE.ShaderMaterial {
@@ -2282,7 +2357,7 @@ export class TerrainEngine {
       depthTest: false,
       depthWrite: false,
       vertexShader: `
-        varying vec2 vUv;
+        out vec2 vUv;
         void main() {
           vUv = uv;
           gl_Position = vec4(position.xy, 0.0, 1.0);
@@ -2333,7 +2408,7 @@ export class TerrainEngine {
         uniform vec3 uCirrusColor;
         uniform float uFogDensity;
 
-        varying vec2 vUv;
+        in vec2 vUv;
 
         float remap(float v, float a0, float a1, float b0, float b1) {
           return b0 + ((v - a0) / max(1e-5, a1 - a0)) * (b1 - b0);
@@ -2357,9 +2432,10 @@ export class TerrainEngine {
           outH = clamp(h, 0.0, 1.0);
           if (h <= 0.0 || h >= 1.0) return 0.0;
 
-          vec2 weatherUv = (p.xz - uWindOffset) * 0.000062;
+          vec2 weatherUv = (p.xz - uWindOffset) * 0.00018;
           vec4 wMap = texture(uWeatherTex, weatherUv);
-          float localCov = mix(wMap.r * 0.85 + wMap.a * 0.15, wMap.r, 0.72);
+          vec4 wBreak = texture(uWeatherTex, weatherUv * 2.4 + vec2(0.37, 0.71));
+          float localCov = (wMap.r * 0.58 + wBreak.r * 0.42) * 0.88 + wMap.a * 0.12;
           float covThres = clamp(1.0 - uCloudCover * 1.12, 0.02, 0.96);
           float weatherCov = smoothstep(covThres - 0.16, covThres + 0.34, localCov);
           if (weatherCov <= 0.002) return 0.0;
@@ -2375,7 +2451,7 @@ export class TerrainEngine {
           // Altitude-dependent wind shear & continuous convective evolution
           vec3 q = p;
           q.xz -= uWindOffset + uWindShear * h;
-          vec3 macroUVW = q * 0.00024 + vec3(uEvolTime * 0.0055, uEvolTime * 0.0022, -uEvolTime * 0.0038);
+          vec3 macroUVW = q * 0.00034 + vec3(uEvolTime * 0.0055, uEvolTime * 0.0022, -uEvolTime * 0.0038);
           vec4 shape = texture(uShapeTex, macroUVW);
           float lowFreqFbm = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
           float baseShape = clamp(remap(shape.r, -(1.0 - lowFreqFbm) * 0.76, 1.0, 0.0, 1.0), 0.0, 1.0);
@@ -2536,6 +2612,110 @@ export class TerrainEngine {
     });
   }
 
+  private createCloudShadowMaterial(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      uniforms: this.cloudShadowUniforms,
+      depthTest: false,
+      depthWrite: false,
+      vertexShader: `
+        out vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: `
+        precision highp float;
+        precision highp sampler3D;
+
+        layout(location = 0) out vec4 fragColor;
+
+        uniform sampler3D uShapeTex;
+        uniform sampler2D uWeatherTex;
+        uniform float uCloudBaseY;
+        uniform float uCloudTopY;
+        uniform vec2 uWindOffset;
+        uniform vec2 uWindShear;
+        uniform float uEvolTime;
+        uniform float uCloudCover;
+        uniform float uDensityMult;
+        uniform float uTowerBias;
+        uniform float uAnvilSpread;
+        uniform float uCloudTypeRatio;
+        uniform vec3 uLightDir;
+        uniform vec2 uShadowCenterXZ;
+        uniform float uShadowSpanM;
+        uniform float uShadowSteps;
+
+        in vec2 vUv;
+
+        float remap(float v, float a0, float a1, float b0, float b1) {
+          return b0 + ((v - a0) / max(1e-5, a1 - a0)) * (b1 - b0);
+        }
+
+        float sampleShadowCloudDensity(vec3 p) {
+          float slabH = max(40.0, uCloudTopY - uCloudBaseY);
+          float h = (p.y - uCloudBaseY) / slabH;
+          if (h <= 0.0 || h >= 1.0) return 0.0;
+
+          vec2 weatherUv = (p.xz - uWindOffset) * 0.00018;
+          vec4 wMap = texture(uWeatherTex, weatherUv);
+          vec4 wBreak = texture(uWeatherTex, weatherUv * 2.4 + vec2(0.37, 0.71));
+          float localCov = (wMap.r * 0.58 + wBreak.r * 0.42) * 0.88 + wMap.a * 0.12;
+          float covThres = clamp(1.0 - uCloudCover * 1.12, 0.02, 0.96);
+          float weatherCov = smoothstep(covThres - 0.16, covThres + 0.34, localCov);
+          if (weatherCov <= 0.002) return 0.0;
+
+          float towerCap = mix(0.42, 1.0, clamp(wMap.g * uTowerBias + (1.0 - uTowerBias) * 0.62, 0.0, 1.0));
+          float cumulusProf = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(towerCap * 0.56, towerCap, h));
+          float deckProf = smoothstep(0.0, 0.18, h) * (1.0 - smoothstep(0.62, 0.98, h));
+          float heightGrad = mix(deckProf, cumulusProf, uCloudTypeRatio);
+          float anvilBand = smoothstep(0.56, 0.82, h) * (1.0 - smoothstep(0.84, 1.0, h));
+          heightGrad = max(heightGrad, anvilBand * uAnvilSpread * 0.72);
+          if (heightGrad <= 0.002) return 0.0;
+
+          vec3 q = p;
+          q.xz -= uWindOffset + uWindShear * h;
+          vec3 macroUVW = q * 0.00034 + vec3(uEvolTime * 0.0055, uEvolTime * 0.0022, -uEvolTime * 0.0038);
+          vec4 shape = texture(uShapeTex, macroUVW);
+          float lowFreqFbm = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
+          float baseShape = clamp(remap(shape.r, -(1.0 - lowFreqFbm) * 0.76, 1.0, 0.0, 1.0), 0.0, 1.0);
+          baseShape = clamp(baseShape * heightGrad + anvilBand * uAnvilSpread * 0.12, 0.0, 1.0);
+
+          float shaped = clamp(remap(baseShape, 1.0 - weatherCov, 1.0, 0.0, 1.0), 0.0, 1.0);
+          return shaped * uDensityMult * 0.046;
+        }
+
+        void main() {
+          if (uCloudCover <= 0.005) {
+            fragColor = vec4(1.0, 0.0, 0.0, 1.0);
+            return;
+          }
+
+          vec2 baseXZ = uShadowCenterXZ + (vUv - 0.5) * uShadowSpanM;
+          vec3 pBase = vec3(baseXZ.x, uCloudBaseY, baseXZ.y);
+          vec3 sunStepDir = normalize(vec3(uLightDir.x, max(0.16, uLightDir.y), uLightDir.z));
+          float slabH = max(60.0, uCloudTopY - uCloudBaseY);
+          float pathLen = min(slabH / sunStepDir.y, 2400.0);
+
+          int steps = int(uShadowSteps + 0.5);
+          float stepLen = pathLen / max(1.0, float(steps));
+          float tau = 0.0;
+          for (int i = 0; i < 8; i++) {
+            if (i >= steps) break;
+            float f = (float(i) + 0.5) / float(steps);
+            vec3 p = pBase + sunStepDir * (f * pathLen);
+            tau += sampleShadowCloudDensity(p) * stepLen;
+          }
+
+          float trans = exp(-tau * 0.22) * 0.84 + exp(-tau * 0.06) * 0.16;
+          fragColor = vec4(clamp(trans, 0.0, 1.0), 0.0, 0.0, 1.0);
+        }
+      `,
+    });
+  }
+
   private createCloudCompositeMaterial(): THREE.ShaderMaterial {
     return new THREE.ShaderMaterial({
       uniforms: this.compositeUniforms,
@@ -2567,8 +2747,8 @@ export class TerrainEngine {
           return (2.0 * uCamNear * uCamFar) / max(1e-4, uCamFar + uCamNear - ndcZ * (uCamFar - uCamNear));
         }
 
-        float compHash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        float compIgn(vec2 p) {
+          return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
         }
 
         void main() {
@@ -2599,28 +2779,50 @@ export class TerrainEngine {
           vec3 cloudRadiance = cloudSample.rgb;
           float cloudT = clamp(cloudSample.a, 0.0, 1.0);
 
-          // Screen-space crepuscular sunbeams / god rays through cloud gaps & mountain ridges
+          // Screen-space crepuscular sunbeams: 24 IGN-jittered radial taps with crisp ray contrast
           vec3 shaftsCol = vec3(0.0);
           if (uGodRayStrength > 0.005 && uSunRayVis > 0.005) {
             vec2 toSun = uSunScreenPos - vUv;
-            float distSun = length(toSun);
-            float radialFalloff = smoothstep(1.35, 0.02, distSun);
-            if (radialFalloff > 0.005) {
-              vec2 stepUv = toSun * (0.68 / 10.0);
-              vec2 rayUv = vUv;
+            float aspect = uFullRes.x / max(1.0, uFullRes.y);
+            float distSun = length(vec2(toSun.x * aspect, toSun.y));
+            float radialFalloff = pow(clamp(1.0 - distSun / 1.28, 0.0, 1.0), 1.65);
+
+            // Real atmospheric shafts grow with air path length: keep off immediate 25m foreground, visible across valleys & sky
+            float isSkyPixel = step(0.999998, centerD);
+            float airColumnFactor = mix(smoothstep(24.0, 680.0, centerZ), 1.0, isSkyPixel);
+
+            if (radialFalloff > 0.005 && airColumnFactor > 0.005) {
+              float rawLen = max(1e-4, length(toSun));
+              float marchSpan = min(0.42, rawLen);
+              vec2 dirToSun = toSun / rawLen;
+              const int NUM_RAY_TAPS = 28;
+              vec2 stepUv = dirToSun * (marchSpan / float(NUM_RAY_TAPS));
+              vec2 rayUv = vUv + stepUv * compIgn(gl_FragCoord.xy);
               float decay = 1.0;
               float shaftAcc = 0.0;
-              for (int i = 0; i < 10; i++) {
-                rayUv += stepUv;
-                if (rayUv.x < 0.0 || rayUv.x > 1.0 || rayUv.y < 0.0 || rayUv.y > 1.0) break;
-                float rDepth = texture2D(tSceneDepth, rayUv).r;
-                float rZ = linearizeDepth(rDepth);
-                float skyMask = rDepth >= 0.999998 ? 1.0 : smoothstep(14000.0, 28000.0, rZ);
-                float cTrans = texture2D(tCloudTex, rayUv).a;
+              float weightAcc = 0.0;
+              for (int i = 0; i < NUM_RAY_TAPS; i++) {
+                if (i > 0 && (rayUv.x < 0.0 || rayUv.x > 1.0 || rayUv.y < 0.0 || rayUv.y > 1.0)) break;
+                vec2 sUv = clamp(rayUv, vec2(0.001), vec2(0.999));
+                float rDepth = texture2D(tSceneDepth, sUv).r;
+                float skyMask = rDepth >= 0.999998 ? 1.0 : 0.0;
+                float cTrans = pow(clamp(texture2D(tCloudTex, sUv).a, 0.0, 1.0), 1.4);
                 shaftAcc += cTrans * skyMask * decay;
-                decay *= 0.88;
+                weightAcc += decay;
+                decay *= 0.91;
+                rayUv += stepUv;
               }
-              shaftsCol = uGodRayColor * (shaftAcc * 0.042) * radialFalloff * uGodRayStrength * uSunRayVis;
+              float shaftNorm = shaftAcc / max(1e-4, weightAcc);
+              float beamContrast = smoothstep(0.06, 0.88, shaftNorm);
+              float cloudPassMod = mix(0.84, 1.0, cloudT);
+              shaftsCol =
+                uGodRayColor *
+                (beamContrast * 0.58) *
+                radialFalloff *
+                airColumnFactor *
+                cloudPassMod *
+                uGodRayStrength *
+                uSunRayVis;
             }
           }
 
@@ -2630,8 +2832,8 @@ export class TerrainEngine {
           #include <colorspace_fragment>
 
           // Final 8-bit triangular dither eliminates contour banding in deep night skies & gradients
-          float d1 = compHash(gl_FragCoord.xy);
-          float d2 = compHash(gl_FragCoord.xy + vec2(17.0, 31.0));
+          float d1 = compIgn(gl_FragCoord.xy);
+          float d2 = compIgn(gl_FragCoord.xy + vec2(17.0, 31.0));
           gl_FragColor.rgb += (d1 + d2 - 1.0) * (1.15 / 255.0);
         }
       `,
@@ -2756,16 +2958,18 @@ export class TerrainEngine {
 
   private terrainMaterial(map: THREE.Texture): THREE.MeshLambertMaterial {
     const m = new THREE.MeshLambertMaterial({ map, side: THREE.FrontSide });
-    m.customProgramCacheKey = () => 'terrain-shader-v5';
+    m.customProgramCacheKey = () => 'terrain-shader-v6';
     m.onBeforeCompile = (sh) => {
       sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
       sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
       sh.uniforms.uSunDir = this.terrainUniforms.uSunDir;
-      sh.uniforms.uCloudWeatherTex = this.terrainUniforms.uCloudWeatherTex;
-      sh.uniforms.uCloudWindOffset = this.terrainUniforms.uCloudWindOffset;
+      sh.uniforms.uCloudShadowMap = this.terrainUniforms.uCloudShadowMap;
+      sh.uniforms.uShadowCenterXZ = this.terrainUniforms.uShadowCenterXZ;
+      sh.uniforms.uShadowSpanM = this.terrainUniforms.uShadowSpanM;
       sh.uniforms.uCloudCover = this.terrainUniforms.uCloudCover;
       sh.uniforms.uCloudShadowStrength = this.terrainUniforms.uCloudShadowStrength;
       sh.uniforms.uCloudBaseY = this.terrainUniforms.uCloudBaseY;
+      sh.uniforms.uCloudTopY = this.terrainUniforms.uCloudTopY;
 
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vWP; varying vec3 vWNorm;')
@@ -2782,11 +2986,29 @@ export class TerrainEngine {
           uniform sampler2D noiseTex;
           uniform float uShaderQuality;
           uniform vec3 uSunDir;
-          uniform sampler2D uCloudWeatherTex;
-          uniform vec2 uCloudWindOffset;
+          uniform sampler2D uCloudShadowMap;
+          uniform vec2 uShadowCenterXZ;
+          uniform float uShadowSpanM;
           uniform float uCloudCover;
           uniform float uCloudShadowStrength;
-          uniform float uCloudBaseY;`
+          uniform float uCloudBaseY;
+          uniform float uCloudTopY;
+
+          float sampleWorldCloudShadow(vec3 wp) {
+            if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
+            float sy = max(0.16, uSunDir.y);
+            float elevBelow = max(0.0, uCloudBaseY - wp.y);
+            vec2 baseXZ = wp.xz + uSunDir.xz * (elevBelow / sy);
+            vec2 sUv = (baseXZ - uShadowCenterXZ) / max(100.0, uShadowSpanM) + 0.5;
+            vec2 edgeDist = abs(sUv - 0.5) * 2.0;
+            float mapValid = 1.0 - smoothstep(0.84, 1.0, max(edgeDist.x, edgeDist.y));
+            float tMap = texture2D(uCloudShadowMap, clamp(sUv, vec2(0.002), vec2(0.998))).r;
+            float fallbackT = 1.0 - uCloudCover * 0.45;
+            float cloudT = mix(fallbackT, tMap, mapValid);
+            float aboveFade = smoothstep(uCloudTopY, uCloudBaseY, wp.y);
+            float atten = (1.0 - cloudT) * uCloudShadowStrength * aboveFade;
+            return clamp(1.0 - atten, 0.08, 1.0);
+          }`
         )
         .replace(
           '#include <map_fragment>',
@@ -2837,17 +3059,9 @@ export class TerrainEngine {
         .replace(
           '#include <lights_fragment_end>',
           `#include <lights_fragment_end>
-          if (uCloudShadowStrength > 0.005 && uSunDir.y > 0.02) {
-            float elevBelowCloud = max(0.0, uCloudBaseY - vWP.y);
-            vec2 cloudProjXZ = vWP.xz + uSunDir.xz * (elevBelowCloud / max(0.16, uSunDir.y));
-            vec2 cUv = (cloudProjXZ - uCloudWindOffset) * 0.000062;
-            float wCov = texture2D(uCloudWeatherTex, cUv).r;
-            float covThres = clamp(1.0 - uCloudCover * 1.12, 0.02, 0.96);
-            float covMask = smoothstep(covThres - 0.12, covThres + 0.28, wCov);
-            float aboveFade = smoothstep(uCloudBaseY + 140.0, uCloudBaseY - 90.0, vWP.y);
-            float cShadow = 1.0 - covMask * uCloudShadowStrength * aboveFade;
-            reflectedLight.directDiffuse *= cShadow;
-          }`
+          float cShadow = sampleWorldCloudShadow(vWP);
+          reflectedLight.directDiffuse *= cShadow;
+          reflectedLight.indirectDiffuse *= mix(vec3(0.54, 0.60, 0.72), vec3(1.0), cShadow);`
         );
     };
     return m;
@@ -2861,7 +3075,7 @@ export class TerrainEngine {
       polygonOffsetFactor: -4,
       polygonOffsetUnits: -4,
     });
-    m.customProgramCacheKey = () => 'osm-water-shader-v1';
+    m.customProgramCacheKey = () => 'osm-water-shader-v2';
     m.onBeforeCompile = (sh) => {
       sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
       sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
@@ -2872,6 +3086,13 @@ export class TerrainEngine {
       sh.uniforms.uMoonLightColor = this.terrainUniforms.uMoonLightColor;
       sh.uniforms.uMoonLightFactor = this.terrainUniforms.uMoonLightFactor;
       sh.uniforms.uTime = this.foliageUniforms.uTime;
+      sh.uniforms.uCloudShadowMap = this.terrainUniforms.uCloudShadowMap;
+      sh.uniforms.uShadowCenterXZ = this.terrainUniforms.uShadowCenterXZ;
+      sh.uniforms.uShadowSpanM = this.terrainUniforms.uShadowSpanM;
+      sh.uniforms.uCloudCover = this.terrainUniforms.uCloudCover;
+      sh.uniforms.uCloudShadowStrength = this.terrainUniforms.uCloudShadowStrength;
+      sh.uniforms.uCloudBaseY = this.terrainUniforms.uCloudBaseY;
+      sh.uniforms.uCloudTopY = this.terrainUniforms.uCloudTopY;
 
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vWaterWP;')
@@ -2892,7 +3113,37 @@ export class TerrainEngine {
           uniform vec3 uMoonDir;
           uniform vec3 uMoonLightColor;
           uniform float uMoonLightFactor;
-          uniform float uTime;`
+          uniform float uTime;
+          uniform sampler2D uCloudShadowMap;
+          uniform vec2 uShadowCenterXZ;
+          uniform float uShadowSpanM;
+          uniform float uCloudCover;
+          uniform float uCloudShadowStrength;
+          uniform float uCloudBaseY;
+          uniform float uCloudTopY;
+
+          float sampleWaterCloudShadow(vec3 wp) {
+            if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
+            float sy = max(0.16, uSunDir.y);
+            float elevBelow = max(0.0, uCloudBaseY - wp.y);
+            vec2 baseXZ = wp.xz + uSunDir.xz * (elevBelow / sy);
+            vec2 sUv = (baseXZ - uShadowCenterXZ) / max(100.0, uShadowSpanM) + 0.5;
+            vec2 edgeDist = abs(sUv - 0.5) * 2.0;
+            float mapValid = 1.0 - smoothstep(0.84, 1.0, max(edgeDist.x, edgeDist.y));
+            float tMap = texture2D(uCloudShadowMap, clamp(sUv, vec2(0.002), vec2(0.998))).r;
+            float fallbackT = 1.0 - uCloudCover * 0.45;
+            float cloudT = mix(fallbackT, tMap, mapValid);
+            float aboveFade = smoothstep(uCloudTopY, uCloudBaseY, wp.y);
+            float atten = (1.0 - cloudT) * uCloudShadowStrength * aboveFade;
+            return clamp(1.0 - atten, 0.08, 1.0);
+          }`
+        )
+        .replace(
+          '#include <lights_fragment_end>',
+          `#include <lights_fragment_end>
+          float wCloudShadow = sampleWaterCloudShadow(vWaterWP);
+          reflectedLight.directDiffuse *= wCloudShadow;
+          reflectedLight.indirectDiffuse *= mix(vec3(0.58, 0.64, 0.76), vec3(1.0), wCloudShadow);`
         )
         .replace(
           '#include <opaque_fragment>',
@@ -2905,7 +3156,7 @@ export class TerrainEngine {
             float fresnel = mix(0.18, 0.95, pow(1.0 - clamp(-viewToFrag.y, 0.0, 1.0), 3.2));
             if (uSunDir.y > -0.02 && uSunDirectVis > 0.01) {
               float spec = pow(max(dot(refl, normalize(uSunDir)), 0.0), 64.0);
-              outgoingLight += uSunGlow * spec * fresnel * 0.75 * uSunDirectVis * smoothstep(-0.02, 0.15, uSunDir.y);
+              outgoingLight += uSunGlow * spec * fresnel * 0.75 * uSunDirectVis * wCloudShadow * smoothstep(-0.02, 0.15, uSunDir.y);
             }
             if (uMoonLightFactor > 0.01 && uMoonDir.y > -0.01) {
               float moonSpec = pow(max(dot(refl, normalize(uMoonDir)), 0.0), 72.0);
@@ -2913,6 +3164,72 @@ export class TerrainEngine {
             }
           }
           #include <opaque_fragment>`
+        );
+    };
+    return m;
+  }
+
+  private osmStructureMaterial(): THREE.MeshLambertMaterial {
+    const m = new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
+    });
+    m.customProgramCacheKey = () => 'osm-struct-shader-v1';
+    m.onBeforeCompile = (sh) => {
+      sh.uniforms.uSunDir = this.terrainUniforms.uSunDir;
+      sh.uniforms.uCloudShadowMap = this.terrainUniforms.uCloudShadowMap;
+      sh.uniforms.uShadowCenterXZ = this.terrainUniforms.uShadowCenterXZ;
+      sh.uniforms.uShadowSpanM = this.terrainUniforms.uShadowSpanM;
+      sh.uniforms.uCloudCover = this.terrainUniforms.uCloudCover;
+      sh.uniforms.uCloudShadowStrength = this.terrainUniforms.uCloudShadowStrength;
+      sh.uniforms.uCloudBaseY = this.terrainUniforms.uCloudBaseY;
+      sh.uniforms.uCloudTopY = this.terrainUniforms.uCloudTopY;
+
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vStructWP;')
+        .replace(
+          '#include <begin_vertex>',
+          '#include <begin_vertex>\nvStructWP=(modelMatrix*vec4(position,1.0)).xyz;'
+        );
+      sh.fragmentShader = sh.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          varying vec3 vStructWP;
+          uniform vec3 uSunDir;
+          uniform sampler2D uCloudShadowMap;
+          uniform vec2 uShadowCenterXZ;
+          uniform float uShadowSpanM;
+          uniform float uCloudCover;
+          uniform float uCloudShadowStrength;
+          uniform float uCloudBaseY;
+          uniform float uCloudTopY;
+
+          float sampleStructCloudShadow(vec3 wp) {
+            if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
+            float sy = max(0.16, uSunDir.y);
+            float elevBelow = max(0.0, uCloudBaseY - wp.y);
+            vec2 baseXZ = wp.xz + uSunDir.xz * (elevBelow / sy);
+            vec2 sUv = (baseXZ - uShadowCenterXZ) / max(100.0, uShadowSpanM) + 0.5;
+            vec2 edgeDist = abs(sUv - 0.5) * 2.0;
+            float mapValid = 1.0 - smoothstep(0.84, 1.0, max(edgeDist.x, edgeDist.y));
+            float tMap = texture2D(uCloudShadowMap, clamp(sUv, vec2(0.002), vec2(0.998))).r;
+            float fallbackT = 1.0 - uCloudCover * 0.45;
+            float cloudT = mix(fallbackT, tMap, mapValid);
+            float aboveFade = smoothstep(uCloudTopY, uCloudBaseY, wp.y);
+            float atten = (1.0 - cloudT) * uCloudShadowStrength * aboveFade;
+            return clamp(1.0 - atten, 0.08, 1.0);
+          }`
+        )
+        .replace(
+          '#include <lights_fragment_end>',
+          `#include <lights_fragment_end>
+          float sCloudShadow = sampleStructCloudShadow(vStructWP);
+          reflectedLight.directDiffuse *= sCloudShadow;
+          reflectedLight.indirectDiffuse *= mix(vec3(0.54, 0.60, 0.72), vec3(1.0), sCloudShadow);`
         );
     };
     return m;
@@ -3929,17 +4246,7 @@ export class TerrainEngine {
       g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
       g.setAttribute('color', new THREE.Float32BufferAttribute(cl, 3));
       g.computeVertexNormals();
-      const m = new THREE.Mesh(
-        g,
-        mat ??
-          new THREE.MeshLambertMaterial({
-            vertexColors: true,
-            side: THREE.DoubleSide,
-            polygonOffset: true,
-            polygonOffsetFactor: -4,
-            polygonOffsetUnits: -4,
-          })
-      );
+      const m = new THREE.Mesh(g, mat ?? this.osmStructureMaterial());
       m.castShadow = castShadow;
       m.receiveShadow = true;
       this.world.add(m);
@@ -3977,10 +4284,9 @@ export class TerrainEngine {
     }
     this.applyAtmosphere();
 
-    const { fx, fy, mpp, cs } = latLonToTileFloat(lat, lon);
+    const { fx, fy, cs } = latLonToTileFloat(lat, lon);
     this.tx0 = Math.floor(fx);
     this.ty0 = Math.floor(fy);
-    this.mpp = mpp;
     this.cs = cs;
 
     const c0: ChunkData = { x: this.tx0, y: this.ty0, lod: -1, H: null };
@@ -4176,19 +4482,44 @@ export class TerrainEngine {
     this.cloudUniforms.uCamPos.value.copy(this.camera.position);
 
     const sunForwardDot = this.skyUniforms.uSunDir.value.dot(this.cloudUniforms.uCamForward.value);
-    if (sunForwardDot > 0.04) {
+    if (sunForwardDot > 0.14) {
       this._sunProj.copy(this.camera.position).addScaledVector(this.skyUniforms.uSunDir.value, 28000);
       this._sunProj.project(this.camera);
       this.compositeUniforms.uSunScreenPos.value.set(
         this._sunProj.x * 0.5 + 0.5,
         this._sunProj.y * 0.5 + 0.5
       );
-      this.compositeUniforms.uSunRayVis.value = clamp((sunForwardDot - 0.04) / 0.32, 0, 1);
+      this.compositeUniforms.uSunRayVis.value = clamp((sunForwardDot - 0.14) / 0.36, 0, 1);
     } else {
       this.compositeUniforms.uSunRayVis.value = 0;
     }
 
     const prevTarget = this.renderer.getRenderTarget();
+
+    // Update 2D projected cloud shadow map (1:1 locked to volumetric clouds; throttled on Low preset)
+    if (
+      this.terrainUniforms.uCloudShadowStrength.value > 0.005 &&
+      this.terrainUniforms.uCloudCover.value > 0.005 &&
+      this.skyUniforms.uSunDir.value.y > 0.02
+    ) {
+      if (this.cloudQuality !== 'low' || this.cloudShadowDirty || (this.shadowFrameCounter & 1) === 0) {
+        const sy = Math.max(0.16, this.skyUniforms.uSunDir.value.y);
+        const elevAbovePlayer = Math.max(0, this.cloudBaseY - this.player.pos.y);
+        const rawCx = this.player.pos.x + this.skyUniforms.uSunDir.value.x * (elevAbovePlayer / sy);
+        const rawCz = this.player.pos.z + this.skyUniforms.uSunDir.value.z * (elevAbovePlayer / sy);
+        const shadowSpan = this.cloudShadowUniforms.uShadowSpanM.value;
+        const texelWorld = shadowSpan / Math.max(64, this.cloudShadowRT.width);
+        const snapCx = Math.round(rawCx / texelWorld) * texelWorld;
+        const snapCz = Math.round(rawCz / texelWorld) * texelWorld;
+        this.cloudShadowUniforms.uShadowCenterXZ.value.set(snapCx, snapCz);
+
+        this.renderer.setRenderTarget(this.cloudShadowRT);
+        this.renderer.render(this.cloudShadowScene, this.postCamera);
+        this.cloudShadowDirty = false;
+      }
+      this.shadowFrameCounter++;
+    }
+
     this.renderer.setRenderTarget(this.sceneRT);
     this.renderer.clear();
     this.renderer.render(this.scene, this.camera);
@@ -4261,8 +4592,10 @@ export class TerrainEngine {
     this.sceneRT.depthTexture?.dispose();
     this.sceneRT.dispose();
     this.cloudRT.dispose();
+    this.cloudShadowRT.dispose();
     this.postQuadGeo.dispose();
     this.cloudMaterial.dispose();
+    this.cloudShadowMaterial.dispose();
     this.compositeMaterial.dispose();
     this.skyMesh.geometry.dispose();
     (this.skyMesh.material as THREE.ShaderMaterial).dispose();

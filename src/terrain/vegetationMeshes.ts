@@ -799,12 +799,19 @@ export interface FoliageUniforms {
   uSunDir: { value: THREE.Vector3 };
   uSunGlow: { value: THREE.Color };
   uShaderQuality: { value: number };
+  uCloudShadowMap: { value: THREE.Texture | null };
+  uShadowCenterXZ: { value: THREE.Vector2 };
+  uShadowSpanM: { value: number };
+  uCloudBaseY: { value: number };
+  uCloudTopY: { value: number };
+  uCloudCover: { value: number };
+  uCloudShadowStrength: { value: number };
 }
 
 /**
  * Creates a fast MeshLambertMaterial with alpha-tested foliage/bark texture,
  * root-anchored wind sway, subtle ground-root AO, backlit solar translucency,
- * and smooth outer-radius scale fade.
+ * projected cloud shadows, and smooth outer-radius scale fade.
  */
 export function createFoliageMaterial(options: {
   map?: THREE.Texture;
@@ -825,7 +832,7 @@ export function createFoliageMaterial(options: {
     shadowSide: options.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
   });
 
-  mat.customProgramCacheKey = () => 'foliage-shader-v2';
+  mat.customProgramCacheKey = () => 'foliage-shader-v3';
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = options.uniforms.uTime;
@@ -833,6 +840,13 @@ export function createFoliageMaterial(options: {
     shader.uniforms.uSunDir = options.uniforms.uSunDir;
     shader.uniforms.uSunGlow = options.uniforms.uSunGlow;
     shader.uniforms.uShaderQuality = options.uniforms.uShaderQuality;
+    shader.uniforms.uCloudShadowMap = options.uniforms.uCloudShadowMap;
+    shader.uniforms.uShadowCenterXZ = options.uniforms.uShadowCenterXZ;
+    shader.uniforms.uShadowSpanM = options.uniforms.uShadowSpanM;
+    shader.uniforms.uCloudBaseY = options.uniforms.uCloudBaseY;
+    shader.uniforms.uCloudTopY = options.uniforms.uCloudTopY;
+    shader.uniforms.uCloudCover = options.uniforms.uCloudCover;
+    shader.uniforms.uCloudShadowStrength = options.uniforms.uCloudShadowStrength;
     shader.uniforms.uFadeStart = { value: options.fadeStart };
     shader.uniforms.uFadeEnd = { value: options.fadeEnd };
     shader.uniforms.uWindAmp = { value: options.windAmplitude };
@@ -848,6 +862,7 @@ export function createFoliageMaterial(options: {
         uniform float uFadeEnd;
         uniform float uWindAmp;
         varying float vRootY;
+        varying vec3 vFolWP;
         varying vec3 vFolViewDir;`
       )
       .replace(
@@ -873,6 +888,7 @@ export function createFoliageMaterial(options: {
           fWp = instanceMatrix * fWp;
         #endif
         fWp = modelMatrix * fWp;
+        vFolWP = fWp.xyz;
         vFolViewDir = fWp.xyz - cameraPosition;`
       );
 
@@ -884,8 +900,32 @@ export function createFoliageMaterial(options: {
         uniform vec3 uSunGlow;
         uniform float uShaderQuality;
         uniform float uTranslucency;
+        uniform sampler2D uCloudShadowMap;
+        uniform vec2 uShadowCenterXZ;
+        uniform float uShadowSpanM;
+        uniform float uCloudBaseY;
+        uniform float uCloudTopY;
+        uniform float uCloudCover;
+        uniform float uCloudShadowStrength;
         varying float vRootY;
-        varying vec3 vFolViewDir;`
+        varying vec3 vFolWP;
+        varying vec3 vFolViewDir;
+
+        float sampleFoliageCloudShadow(vec3 wp) {
+          if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
+          float sy = max(0.16, uSunDir.y);
+          float elevBelow = max(0.0, uCloudBaseY - wp.y);
+          vec2 baseXZ = wp.xz + uSunDir.xz * (elevBelow / sy);
+          vec2 sUv = (baseXZ - uShadowCenterXZ) / max(100.0, uShadowSpanM) + 0.5;
+          vec2 edgeDist = abs(sUv - 0.5) * 2.0;
+          float mapValid = 1.0 - smoothstep(0.84, 1.0, max(edgeDist.x, edgeDist.y));
+          float tMap = texture2D(uCloudShadowMap, clamp(sUv, vec2(0.002), vec2(0.998))).r;
+          float fallbackT = 1.0 - uCloudCover * 0.45;
+          float cloudT = mix(fallbackT, tMap, mapValid);
+          float aboveFade = smoothstep(uCloudTopY, uCloudBaseY, wp.y);
+          float atten = (1.0 - cloudT) * uCloudShadowStrength * aboveFade;
+          return clamp(1.0 - atten, 0.08, 1.0);
+        }`
       )
       .replace(
         '#include <color_fragment>',
@@ -895,12 +935,19 @@ export function createFoliageMaterial(options: {
         }`
       )
       .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        float fCloudShadow = sampleFoliageCloudShadow(vFolWP);
+        reflectedLight.directDiffuse *= fCloudShadow;
+        reflectedLight.indirectDiffuse *= mix(vec3(0.54, 0.60, 0.72), vec3(1.0), fCloudShadow);`
+      )
+      .replace(
         '#include <opaque_fragment>',
         `if (uShaderQuality > 0.5 && uTranslucency > 0.01 && uSunDir.y > -0.05) {
           vec3 vDir = normalize(vFolViewDir);
           float backLit = pow(clamp(dot(vDir, uSunDir), 0.0, 1.0), 3.0);
           float sunVis = smoothstep(-0.04, 0.14, uSunDir.y);
-          float sssScale = uTranslucency * (uShaderQuality > 1.5 ? 1.15 : 0.75);
+          float sssScale = uTranslucency * (uShaderQuality > 1.5 ? 1.15 : 0.75) * fCloudShadow;
           outgoingLight += diffuseColor.rgb * uSunGlow * backLit * sunVis * sssScale;
         }
         #include <opaque_fragment>`
