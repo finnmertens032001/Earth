@@ -47,7 +47,12 @@ import {
 } from './vegetationMeshes';
 
 import {
+  CLOUD_QUALITY_PRESETS,
+  CLOUD_REGIME_PRESETS,
   computeAtmosphereState,
+  computeCloudLayerBounds,
+  computeCloudLightingState,
+  computeCloudWindVector,
   createEmptyAtmosphereState,
   formatIsoDateUtc,
   localDateAndSolarHoursToUtcMs,
@@ -55,17 +60,24 @@ import {
   TIME_PRESET_HOURS,
   utcMsToLocalSolarHours,
   type AtmosphereState,
+  type CloudQualityId,
+  type CloudRegimeId,
   type QualityPresetId,
   type SkyClockMode,
   type TimePresetId,
   type WeatherType,
 } from './atmosphere';
 import {
+  buildCloudDetailVolume3D,
+  buildCloudShapeVolume3D,
+  buildCloudWeatherMap2D,
+} from './cloudNoise';
+import {
   buildStarCatalogBuffers,
   type BuiltConstellationLabel,
 } from './starCatalog';
 
-export type { QualityPresetId, SkyClockMode, TimePresetId, WeatherType };
+export type { CloudQualityId, CloudRegimeId, QualityPresetId, SkyClockMode, TimePresetId, WeatherType };
 
 export interface HudSnapshot {
   lat: number;
@@ -82,7 +94,15 @@ export interface HudSnapshot {
   moonPhaseName: string;
   moonIllumination: number;
   moonAltitudeDeg: number;
+  moonAzimuthDeg: number;
+  moonParallacticAngleDeg: number;
+  moonAngularDiamDeg: number;
+  horizonDipDeg: number;
   lstHours: number;
+  visiblePlanets: string[];
+  cloudBaseM: number;
+  cloudTopM: number;
+  cloudCirrusM: number;
   status: string;
   ready: boolean;
   pointerLocked: boolean;
@@ -103,8 +123,18 @@ export interface EngineInitialConfig {
   clockMode: SkyClockMode;
   timeSpeed: number;
   constellationsEnabled: boolean;
+  milkyWayIntensity?: number;
+  moonClarityAid?: boolean;
   weather: WeatherType;
   audioEnabled: boolean;
+  cloudRegime?: CloudRegimeId;
+  cloudCoverage?: number;
+  cloudAltitudeOffsetM?: number;
+  cloudWindSpeedMps?: number;
+  cloudWindDirDeg?: number;
+  cloudEvolutionSpeed?: number;
+  cloudGodRays?: boolean;
+  cloudQuality?: CloudQualityId;
 }
 
 interface ChunkData {
@@ -119,6 +149,7 @@ interface ChunkData {
   carved?: boolean;
   mesh?: THREE.Mesh;
   roads?: THREE.Mesh | null;
+  water?: THREE.Mesh | null;
   bld?: THREE.Mesh | null;
   mask?: Uint8Array | null;
   osm?: number;
@@ -177,6 +208,10 @@ export class TerrainEngine {
   private equatorialFrameGroup: THREE.Group;
   private moonMesh: THREE.Mesh;
   private starPoints: THREE.Points;
+  private planetPoints: THREE.Points;
+  private planetPosAttr: THREE.BufferAttribute;
+  private planetColAttr: THREE.BufferAttribute;
+  private planetMagAttr: THREE.BufferAttribute;
   private constellationGroup: THREE.Group;
   private constellationLines: THREE.LineSegments;
   private constellationSprites: Array<{
@@ -187,10 +222,12 @@ export class TerrainEngine {
     uSunDir: { value: THREE.Vector3 };
     uMoonDir: { value: THREE.Vector3 };
     uMoonGlow: { value: number };
+    uMoonExtinctionRgb: { value: THREE.Vector3 };
     uSkyZenith: { value: THREE.Color };
     uSkyHorizon: { value: THREE.Color };
     uSunGlow: { value: THREE.Color };
     uSunDisc: { value: number };
+    uHorizonSin: { value: number };
     uShaderQuality: { value: number };
     uWorldToGalMat: { value: THREE.Matrix3 };
     uMilkyWayVis: { value: number };
@@ -198,20 +235,29 @@ export class TerrainEngine {
   private moonUniforms: {
     uSunDir: { value: THREE.Vector3 };
     uMoonDir: { value: THREE.Vector3 };
+    uMoonRight: { value: THREE.Vector3 };
+    uMoonUp: { value: THREE.Vector3 };
     uMoonSize: { value: number };
-    uMoonExtinction: { value: number };
+    uMoonExtinctionRgb: { value: THREE.Vector3 };
     uMoonIllum: { value: number };
     uMoonVis: { value: number };
+    uSkyZenith: { value: THREE.Color };
+    uSkyHorizon: { value: THREE.Color };
+    uSunGlow: { value: THREE.Color };
+    uHorizonSin: { value: number };
   };
   private starUniforms: {
     uTime: { value: number };
     uStarVis: { value: number };
     uPixelRatio: { value: number };
     uShaderQuality: { value: number };
+    uHorizonSin: { value: number };
+    uElevationScale: { value: number };
   };
   private constellationUniforms: {
     uStarVis: { value: number };
     uLineColor: { value: THREE.Color };
+    uHorizonSin: { value: number };
   };
   private isSoftwareGl: boolean;
 
@@ -253,9 +299,97 @@ export class TerrainEngine {
   private clockMode: SkyClockMode;
   private timeSpeed: number;
   private constellationsEnabled: boolean;
+  private milkyWayIntensity: number;
+  private moonClarityAid: boolean;
   private weather: WeatherType;
   private statusText = 'Initializing terrain...';
   private readonly atmState: AtmosphereState = createEmptyAtmosphereState();
+  private lastHorizonEvalPos: [number, number, number] = [1e9, 1e9, 1e9];
+  private lastHorizonEvalMs = 0;
+
+  // Volumetric + Cirrus Cloud Pipeline State & GPU Resources
+  private terrainMinM = 200;
+  private terrainMeanM = 600;
+  private terrainMaxM = 1200;
+  private hasTerrainBounds = false;
+  private cloudRegime: CloudRegimeId;
+  private cloudCoverage: number;
+  private cloudAltitudeOffsetM: number;
+  private cloudWindSpeedMps: number;
+  private cloudWindDirDeg: number;
+  private cloudEvolutionSpeed: number;
+  private cloudGodRaysEnabled: boolean;
+  private cloudQuality: CloudQualityId;
+  private cloudBaseY = 1400;
+  private cloudTopY = 2600;
+  private cloudCirrusY = 4200;
+  private readonly cloudWindOffset = new THREE.Vector2(0, 0);
+  private readonly cloudCirrusOffset = new THREE.Vector2(0, 0);
+  private cloudEvolTime = 0;
+  private cloudShapeTex: THREE.Data3DTexture;
+  private cloudDetailTex: THREE.Data3DTexture;
+  private cloudWeatherTex: THREE.DataTexture;
+  private sceneRT: THREE.WebGLRenderTarget;
+  private cloudRT: THREE.WebGLRenderTarget;
+  private postQuadGeo: THREE.PlaneGeometry;
+  private postCamera: THREE.OrthographicCamera;
+  private cloudScene: THREE.Scene;
+  private compositeScene: THREE.Scene;
+  private cloudMaterial: THREE.ShaderMaterial;
+  private compositeMaterial: THREE.ShaderMaterial;
+  private cloudUniforms: {
+    tSceneDepth: { value: THREE.DepthTexture };
+    uShapeTex: { value: THREE.Data3DTexture };
+    uDetailTex: { value: THREE.Data3DTexture };
+    uWeatherTex: { value: THREE.DataTexture };
+    uCamRight: { value: THREE.Vector3 };
+    uCamUp: { value: THREE.Vector3 };
+    uCamForward: { value: THREE.Vector3 };
+    uCamPos: { value: THREE.Vector3 };
+    uTanHalfFov: { value: number };
+    uAspect: { value: number };
+    uCamNear: { value: number };
+    uCamFar: { value: number };
+    uCloudRes: { value: THREE.Vector2 };
+    uCloudBaseY: { value: number };
+    uCloudTopY: { value: number };
+    uCirrusBaseY: { value: number };
+    uMaxCloudDist: { value: number };
+    uWindOffset: { value: THREE.Vector2 };
+    uWindShear: { value: THREE.Vector2 };
+    uCirrusOffset: { value: THREE.Vector2 };
+    uEvolTime: { value: number };
+    uCloudCover: { value: number };
+    uDensityMult: { value: number };
+    uTowerBias: { value: number };
+    uAnvilSpread: { value: number };
+    uCloudTypeRatio: { value: number };
+    uCirrusAmount: { value: number };
+    uDetailStrength: { value: number };
+    uMaxSteps: { value: number };
+    uLightSteps: { value: number };
+    uLightDir: { value: THREE.Vector3 };
+    uLightColor: { value: THREE.Color };
+    uLightIntensity: { value: number };
+    uAmbientSky: { value: THREE.Color };
+    uAmbientGround: { value: THREE.Color };
+    uHorizonColor: { value: THREE.Color };
+    uCirrusColor: { value: THREE.Color };
+    uFogDensity: { value: number };
+  };
+  private compositeUniforms: {
+    tSceneColor: { value: THREE.Texture };
+    tSceneDepth: { value: THREE.DepthTexture };
+    tCloudTex: { value: THREE.Texture };
+    uFullRes: { value: THREE.Vector2 };
+    uCloudRes: { value: THREE.Vector2 };
+    uCamNear: { value: number };
+    uCamFar: { value: number };
+    uSunScreenPos: { value: THREE.Vector2 };
+    uSunRayVis: { value: number };
+    uGodRayStrength: { value: number };
+    uGodRayColor: { value: THREE.Color };
+  };
 
   // Player state
   private player = {
@@ -280,6 +414,15 @@ export class TerrainEngine {
     uShaderQuality: { value: number };
     uSunDir: { value: THREE.Vector3 };
     uSunGlow: { value: THREE.Color };
+    uSunDirectVis: { value: number };
+    uMoonDir: { value: THREE.Vector3 };
+    uMoonLightColor: { value: THREE.Color };
+    uMoonLightFactor: { value: number };
+    uCloudWeatherTex: { value: THREE.DataTexture };
+    uCloudWindOffset: { value: THREE.Vector2 };
+    uCloudCover: { value: number };
+    uCloudShadowStrength: { value: number };
+    uCloudBaseY: { value: number };
   };
 
   // Realistic multi-species spatial-patch vegetation system (frustum-culled & incremental)
@@ -327,6 +470,7 @@ export class TerrainEngine {
   private readonly _scale = new THREE.Vector3();
   private readonly _color = new THREE.Color();
   private readonly _lightDir = new THREE.Vector3(0.4, 0.8, 0.3).normalize();
+  private readonly _sunProj = new THREE.Vector3();
 
   constructor(container: HTMLElement, config: EngineInitialConfig, onHudUpdate: (hud: HudSnapshot) => void) {
     this.container = container;
@@ -351,7 +495,22 @@ export class TerrainEngine {
         : localDateAndSolarHoursToUtcMs(this.dateIso, this.timeHours, this.centerLon);
     this.timeSpeed = config.timeSpeed;
     this.constellationsEnabled = config.constellationsEnabled;
+    this.milkyWayIntensity = clamp(config.milkyWayIntensity ?? 1.0, 0, 2.5);
+    this.moonClarityAid = Boolean(config.moonClarityAid);
     this.weather = config.weather;
+
+    this.cloudRegime = config.cloudRegime ?? 'cumulus';
+    this.cloudCoverage = clamp(
+      config.cloudCoverage ?? CLOUD_REGIME_PRESETS[this.cloudRegime].defaultCoverage,
+      0,
+      1
+    );
+    this.cloudAltitudeOffsetM = clamp(config.cloudAltitudeOffsetM ?? 0, -1500, 3000);
+    this.cloudWindSpeedMps = clamp(config.cloudWindSpeedMps ?? 11, 0, 80);
+    this.cloudWindDirDeg = ((config.cloudWindDirDeg ?? 255) % 360 + 360) % 360;
+    this.cloudEvolutionSpeed = clamp(config.cloudEvolutionSpeed ?? 1.0, 0, 4);
+    this.cloudGodRaysEnabled = config.cloudGodRays ?? true;
+    this.cloudQuality = config.cloudQuality ?? 'balanced';
 
     const preset = QUALITY_PRESETS[this.qualityPreset];
     this.shadowFrustumRadius = preset.shadowFrustumRadius;
@@ -392,10 +551,12 @@ export class TerrainEngine {
       uSunDir: { value: new THREE.Vector3(0.4, 0.8, 0.3).normalize() },
       uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
       uMoonGlow: { value: 0.0 },
+      uMoonExtinctionRgb: { value: new THREE.Vector3(0.68, 0.78, 0.98) },
       uSkyZenith: { value: new THREE.Color(0x3878d1) },
       uSkyHorizon: { value: new THREE.Color(0xa3c7e6) },
       uSunGlow: { value: new THREE.Color(0xfff1d6) },
       uSunDisc: { value: 1.0 },
+      uHorizonSin: { value: 0.0 },
       uShaderQuality: { value: preset.shaderQuality },
       uWorldToGalMat: { value: new THREE.Matrix3() },
       uMilkyWayVis: { value: 0.0 },
@@ -403,14 +564,20 @@ export class TerrainEngine {
     this.skyMesh = this.createSkyDome();
     this.celestialGroup.add(this.skyMesh);
 
-    // Phased Moon billboard
+    // Phased Moon disc oriented by real lunar north / parallactic angle at true angular diameter
     this.moonUniforms = {
       uSunDir: { value: this.skyUniforms.uSunDir.value },
       uMoonDir: { value: this.skyUniforms.uMoonDir.value },
-      uMoonSize: { value: 1850 },
-      uMoonExtinction: { value: 0.0 },
+      uMoonRight: { value: new THREE.Vector3(-1, 0, 0) },
+      uMoonUp: { value: new THREE.Vector3(0, 1, 0) },
+      uMoonSize: { value: 244 },
+      uMoonExtinctionRgb: { value: new THREE.Vector3(1, 1, 1) },
       uMoonIllum: { value: 0.5 },
       uMoonVis: { value: 1.0 },
+      uSkyZenith: { value: this.skyUniforms.uSkyZenith.value },
+      uSkyHorizon: { value: this.skyUniforms.uSkyHorizon.value },
+      uSunGlow: { value: this.skyUniforms.uSunGlow.value },
+      uHorizonSin: { value: 0.0 },
     };
     this.moonMesh = this.createMoonMesh();
     this.celestialGroup.add(this.moonMesh);
@@ -420,19 +587,29 @@ export class TerrainEngine {
     this.equatorialFrameGroup.matrixAutoUpdate = false;
     this.celestialGroup.add(this.equatorialFrameGroup);
 
-    const catalog = buildStarCatalogBuffers(26500, 2400);
+    const catalog = buildStarCatalogBuffers(26500, 7500);
     this.starUniforms = {
       uTime: { value: 0 },
       uStarVis: { value: 0.0 },
       uPixelRatio: { value: 1.0 },
       uShaderQuality: { value: preset.shaderQuality },
+      uHorizonSin: { value: 0.0 },
+      uElevationScale: { value: 1.0 },
     };
     this.starPoints = this.createStarField(catalog, preset.maxStars);
     this.equatorialFrameGroup.add(this.starPoints);
 
+    const planetSetup = this.createPlanetField();
+    this.planetPoints = planetSetup.points;
+    this.planetPosAttr = planetSetup.posAttr;
+    this.planetColAttr = planetSetup.colAttr;
+    this.planetMagAttr = planetSetup.magAttr;
+    this.celestialGroup.add(this.planetPoints);
+
     this.constellationUniforms = {
       uStarVis: { value: 0.0 },
       uLineColor: { value: new THREE.Color(0x7fb4eb) },
+      uHorizonSin: { value: 0.0 },
     };
     const constel = this.createConstellations(catalog);
     this.constellationGroup = constel.group;
@@ -471,6 +648,128 @@ export class TerrainEngine {
     this.vegGroup = new THREE.Group();
     this.world.add(this.vegGroup);
 
+    // Pre-baked cached 3D & 2D volumetric cloud noise volumes (generated once at startup)
+    const shapeVol = buildCloudShapeVolume3D(64);
+    this.cloudShapeTex = new THREE.Data3DTexture(shapeVol.data, shapeVol.size, shapeVol.size, shapeVol.size);
+    this.cloudShapeTex.format = THREE.RGBAFormat;
+    this.cloudShapeTex.type = THREE.UnsignedByteType;
+    this.cloudShapeTex.wrapS = THREE.RepeatWrapping;
+    this.cloudShapeTex.wrapT = THREE.RepeatWrapping;
+    this.cloudShapeTex.wrapR = THREE.RepeatWrapping;
+    this.cloudShapeTex.minFilter = THREE.LinearFilter;
+    this.cloudShapeTex.magFilter = THREE.LinearFilter;
+    this.cloudShapeTex.generateMipmaps = false;
+    this.cloudShapeTex.needsUpdate = true;
+
+    const detailVol = buildCloudDetailVolume3D(32);
+    this.cloudDetailTex = new THREE.Data3DTexture(detailVol.data, detailVol.size, detailVol.size, detailVol.size);
+    this.cloudDetailTex.format = THREE.RGBAFormat;
+    this.cloudDetailTex.type = THREE.UnsignedByteType;
+    this.cloudDetailTex.wrapS = THREE.RepeatWrapping;
+    this.cloudDetailTex.wrapT = THREE.RepeatWrapping;
+    this.cloudDetailTex.wrapR = THREE.RepeatWrapping;
+    this.cloudDetailTex.minFilter = THREE.LinearFilter;
+    this.cloudDetailTex.magFilter = THREE.LinearFilter;
+    this.cloudDetailTex.generateMipmaps = false;
+    this.cloudDetailTex.needsUpdate = true;
+
+    const weatherMap = buildCloudWeatherMap2D(256);
+    this.cloudWeatherTex = new THREE.DataTexture(weatherMap.data, weatherMap.size, weatherMap.size, THREE.RGBAFormat);
+    this.cloudWeatherTex.wrapS = THREE.RepeatWrapping;
+    this.cloudWeatherTex.wrapT = THREE.RepeatWrapping;
+    this.cloudWeatherTex.minFilter = THREE.LinearFilter;
+    this.cloudWeatherTex.magFilter = THREE.LinearFilter;
+    this.cloudWeatherTex.generateMipmaps = false;
+    this.cloudWeatherTex.needsUpdate = true;
+
+    this.sceneRT = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+    });
+    this.sceneRT.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+    this.sceneRT.depthTexture.minFilter = THREE.NearestFilter;
+    this.sceneRT.depthTexture.magFilter = THREE.NearestFilter;
+
+    this.cloudRT = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+    });
+
+    const cloudQCfg = CLOUD_QUALITY_PRESETS[this.cloudQuality];
+    const regimeCfg = CLOUD_REGIME_PRESETS[this.cloudRegime];
+    this.cloudUniforms = {
+      tSceneDepth: { value: this.sceneRT.depthTexture },
+      uShapeTex: { value: this.cloudShapeTex },
+      uDetailTex: { value: this.cloudDetailTex },
+      uWeatherTex: { value: this.cloudWeatherTex },
+      uCamRight: { value: new THREE.Vector3(1, 0, 0) },
+      uCamUp: { value: new THREE.Vector3(0, 1, 0) },
+      uCamForward: { value: new THREE.Vector3(0, 0, -1) },
+      uCamPos: { value: new THREE.Vector3() },
+      uTanHalfFov: { value: Math.tan((68 * Math.PI) / 360) },
+      uAspect: { value: window.innerWidth / Math.max(1, window.innerHeight) },
+      uCamNear: { value: 0.6 },
+      uCamFar: { value: 40000 },
+      uCloudRes: { value: new THREE.Vector2(1, 1) },
+      uCloudBaseY: { value: this.cloudBaseY },
+      uCloudTopY: { value: this.cloudTopY },
+      uCirrusBaseY: { value: this.cloudCirrusY },
+      uMaxCloudDist: { value: 27500 },
+      uWindOffset: { value: this.cloudWindOffset },
+      uWindShear: { value: new THREE.Vector2(140, 0) },
+      uCirrusOffset: { value: this.cloudCirrusOffset },
+      uEvolTime: { value: 0 },
+      uCloudCover: { value: this.cloudCoverage },
+      uDensityMult: { value: regimeCfg.densityMult },
+      uTowerBias: { value: regimeCfg.towerBias },
+      uAnvilSpread: { value: regimeCfg.anvilSpread },
+      uCloudTypeRatio: { value: regimeCfg.cloudTypeRatio },
+      uCirrusAmount: { value: regimeCfg.cirrusAmount },
+      uDetailStrength: { value: cloudQCfg.detailStrength },
+      uMaxSteps: { value: cloudQCfg.maxSteps },
+      uLightSteps: { value: cloudQCfg.lightSteps },
+      uLightDir: { value: new THREE.Vector3(0.4, 0.8, 0.3).normalize() },
+      uLightColor: { value: new THREE.Color(0xfff4e0) },
+      uLightIntensity: { value: 1.8 },
+      uAmbientSky: { value: new THREE.Color(0x6c90c2) },
+      uAmbientGround: { value: new THREE.Color(0x303830) },
+      uHorizonColor: { value: new THREE.Color(0xa3c7e6) },
+      uCirrusColor: { value: new THREE.Color(0xffffff) },
+      uFogDensity: { value: 0.00014 },
+    };
+
+    this.compositeUniforms = {
+      tSceneColor: { value: this.sceneRT.texture },
+      tSceneDepth: { value: this.sceneRT.depthTexture },
+      tCloudTex: { value: this.cloudRT.texture },
+      uFullRes: { value: new THREE.Vector2(1, 1) },
+      uCloudRes: { value: new THREE.Vector2(1, 1) },
+      uCamNear: { value: 0.6 },
+      uCamFar: { value: 40000 },
+      uSunScreenPos: { value: new THREE.Vector2(0.5, 0.5) },
+      uSunRayVis: { value: 0 },
+      uGodRayStrength: { value: 0 },
+      uGodRayColor: { value: new THREE.Color(0xffdfa8) },
+    };
+
+    this.postQuadGeo = new THREE.PlaneGeometry(2, 2);
+    this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.cloudMaterial = this.createCloudRaymarchMaterial();
+    this.cloudScene = new THREE.Scene();
+    const cloudQuad = new THREE.Mesh(this.postQuadGeo, this.cloudMaterial);
+    cloudQuad.frustumCulled = false;
+    this.cloudScene.add(cloudQuad);
+
+    this.compositeMaterial = this.createCloudCompositeMaterial();
+    this.compositeScene = new THREE.Scene();
+    const compQuad = new THREE.Mesh(this.postQuadGeo, this.compositeMaterial);
+    compQuad.frustumCulled = false;
+    this.compositeScene.add(compQuad);
+
     // Build shared ground noise texture
     const noiseCanvas = document.createElement('canvas');
     noiseCanvas.width = noiseCanvas.height = 256;
@@ -490,6 +789,15 @@ export class TerrainEngine {
       uShaderQuality: { value: preset.shaderQuality },
       uSunDir: this.foliageUniforms.uSunDir,
       uSunGlow: this.foliageUniforms.uSunGlow,
+      uSunDirectVis: { value: 1.0 },
+      uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
+      uMoonLightColor: { value: new THREE.Color(0x8fb0f2) },
+      uMoonLightFactor: { value: 0.0 },
+      uCloudWeatherTex: { value: this.cloudWeatherTex },
+      uCloudWindOffset: { value: this.cloudWindOffset },
+      uCloudCover: { value: this.cloudCoverage },
+      uCloudShadowStrength: { value: 0.0 },
+      uCloudBaseY: { value: this.cloudBaseY },
     };
 
     // Build procedural botanical textures & multi-part vegetation prototypes once
@@ -690,8 +998,22 @@ export class TerrainEngine {
     this.renderer.setPixelRatio(pr);
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.starUniforms.uPixelRatio.value = pr;
-    this.camera.aspect = window.innerWidth / window.innerHeight;
+    this.camera.aspect = window.innerWidth / Math.max(1, window.innerHeight);
     this.camera.updateProjectionMatrix();
+
+    const bufW = Math.max(1, Math.round(window.innerWidth * pr));
+    const bufH = Math.max(1, Math.round(window.innerHeight * pr));
+    this.sceneRT.setSize(bufW, bufH);
+
+    const cScale = CLOUD_QUALITY_PRESETS[this.cloudQuality].resolutionScale;
+    const cloudW = Math.max(1, Math.round(bufW * cScale));
+    const cloudH = Math.max(1, Math.round(bufH * cScale));
+    this.cloudRT.setSize(cloudW, cloudH);
+
+    this.cloudUniforms.uAspect.value = this.camera.aspect;
+    this.cloudUniforms.uCloudRes.value.set(cloudW, cloudH);
+    this.compositeUniforms.uFullRes.value.set(bufW, bufH);
+    this.compositeUniforms.uCloudRes.value.set(cloudW, cloudH);
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -783,8 +1105,9 @@ export class TerrainEngine {
         this.osmPump();
       } else if (!enabled) {
         this.killObj(c.roads);
+        this.killObj(c.water);
         this.killObj(c.bld);
-        c.roads = c.bld = null;
+        c.roads = c.water = c.bld = null;
         c.osm = 0;
       }
     }
@@ -919,6 +1242,17 @@ export class TerrainEngine {
     this.updateConstellationSprites();
   }
 
+  public setMilkyWayIntensity(intensity: number): void {
+    this.milkyWayIntensity = clamp(intensity, 0, 2.5);
+    this.skyUniforms.uMilkyWayVis.value = this.atmState.milkyWayVisibility * this.milkyWayIntensity;
+  }
+
+  public setMoonClarityAid(enabled: boolean): void {
+    this.moonClarityAid = enabled;
+    this.applyAtmosphere();
+    this.emitHud(true);
+  }
+
   public setTimeSpeed(minutesPerSecond: number): void {
     this.timeSpeed = clamp(minutesPerSecond, 0, 600);
     if (this.timeSpeed > 0 && this.clockMode === 'realtime') {
@@ -930,6 +1264,50 @@ export class TerrainEngine {
     this.weather = w;
     this.foliageUniforms.uWind.value = w === 'rain' ? 1.55 : w === 'snow' ? 1.1 : w === 'overcast' ? 0.9 : 0.7;
     this.createParticles(w);
+    this.applyAtmosphere();
+  }
+
+  public setCloudRegime(regime: CloudRegimeId): void {
+    this.cloudRegime = regime;
+    this.cloudCoverage = CLOUD_REGIME_PRESETS[regime].defaultCoverage;
+    this.applyCloudSettings();
+    this.emitHud(true);
+  }
+
+  public setCloudCoverage(coverage: number): void {
+    this.cloudCoverage = clamp(coverage, 0, 1);
+    this.applyCloudSettings();
+  }
+
+  public setCloudAltitudeOffset(offsetM: number): void {
+    this.cloudAltitudeOffsetM = clamp(offsetM, -1500, 3000);
+    this.applyCloudSettings();
+    this.emitHud(true);
+  }
+
+  public setCloudWindSpeed(speedMps: number): void {
+    this.cloudWindSpeedMps = clamp(speedMps, 0, 80);
+    this.applyCloudSettings();
+  }
+
+  public setCloudWindDir(dirDeg: number): void {
+    this.cloudWindDirDeg = ((dirDeg % 360) + 360) % 360;
+    this.applyCloudSettings();
+  }
+
+  public setCloudEvolutionSpeed(speed: number): void {
+    this.cloudEvolutionSpeed = clamp(speed, 0, 4);
+  }
+
+  public setCloudGodRaysEnabled(enabled: boolean): void {
+    this.cloudGodRaysEnabled = enabled;
+    this.applyAtmosphere();
+  }
+
+  public setCloudQuality(quality: CloudQualityId): void {
+    this.cloudQuality = quality;
+    this.applyCloudSettings();
+    this.handleResize();
     this.applyAtmosphere();
   }
 
@@ -982,11 +1360,11 @@ export class TerrainEngine {
   }
 
   public captureSnapshot(): string {
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     return this.renderer.domElement.toDataURL('image/png');
   }
 
-  // ---- Lighting, Procedural Sky Dome, Milky Way, Moon, Stars & Constellations ----
+  // ---- Lighting, Procedural Sky Dome, Volumetric Clouds, Moon, Stars & Constellations ----
 
   private createSkyDome(): THREE.Mesh {
     const geo = new THREE.SphereGeometry(28000, 32, 20);
@@ -1006,10 +1384,12 @@ export class TerrainEngine {
         uniform vec3 uSunDir;
         uniform vec3 uMoonDir;
         uniform float uMoonGlow;
+        uniform vec3 uMoonExtinctionRgb;
         uniform vec3 uSkyZenith;
         uniform vec3 uSkyHorizon;
         uniform vec3 uSunGlow;
         uniform float uSunDisc;
+        uniform float uHorizonSin;
         uniform float uShaderQuality;
         uniform mat3 uWorldToGalMat;
         uniform float uMilkyWayVis;
@@ -1053,27 +1433,30 @@ export class TerrainEngine {
 
         void main() {
           vec3 dir = normalize(vWorldDir);
-          float elev = clamp(dir.y, -0.25, 1.0);
-          float skyGrad = pow(max(elev, 0.0), 0.48);
+          float elev = clamp(dir.y - uHorizonSin, -0.25, 1.0);
+          float sunRelY = uSunDir.y - uHorizonSin;
+          float nightFactor = 1.0 - smoothstep(-0.14, 0.08, sunRelY);
+          float gradPow = mix(0.48, 0.24, nightFactor);
+          float skyGrad = pow(max(elev, 0.0), gradPow);
           vec3 col = mix(uSkyHorizon, uSkyZenith, skyGrad);
 
-          // Darker ground reflection below the horizon line
+          // Darker ground reflection below the elevation-adjusted horizon line
           if (elev < 0.0) {
-            col = mix(uSkyHorizon, uSkyHorizon * 0.45, smoothstep(0.0, -0.22, elev));
+            col = mix(uSkyHorizon, uSkyHorizon * 0.35, smoothstep(0.0, -0.22, elev));
           }
 
           float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
           float sunWrap = clamp(dot(dir, normalize(uSunDir)) * 0.52 + 0.48, 0.0, 1.0);
           float horizonBand = pow(1.0 - max(elev, 0.0), 2.5);
 
-          // Warm Rayleigh/Mie sunset & sunrise glow near solar azimuth
-          float sunVis = smoothstep(-0.14, 0.12, uSunDir.y);
+          // Warm Rayleigh/Mie sunset, sunrise & sub-horizon twilight scatter near solar azimuth
+          float sunVis = smoothstep(-0.24, 0.12, sunRelY);
           float broadScatter = (pow(sunDot, 3.6) * 0.55 + pow(sunWrap, 2.2) * 0.35) * horizonBand * sunVis;
           col = mix(col, uSunGlow, clamp(broadScatter, 0.0, 0.85));
 
-          // Anti-solar Belt of Venus twilight blush during sunrise/sunset
+          // Anti-solar Belt of Venus twilight blush during civil/nautical twilight
           if (uShaderQuality > 0.5) {
-            float twi = smoothstep(-0.12, 0.02, uSunDir.y) * (1.0 - smoothstep(0.06, 0.28, uSunDir.y));
+            float twi = smoothstep(-0.16, 0.02, sunRelY) * (1.0 - smoothstep(0.06, 0.28, sunRelY));
             float antiSun = max(dot(dir, -normalize(uSunDir)), 0.0);
             col += vec3(0.18, 0.07, 0.14) * pow(antiSun, 2.0) * horizonBand * twi;
           }
@@ -1085,42 +1468,50 @@ export class TerrainEngine {
             col += uSunGlow * (aureole + disc);
           }
 
-          // Subtle lunar atmospheric halo above the horizon
-          if (uMoonGlow > 0.01 && elev > -0.02) {
+          // Subtle lunar atmospheric halo & horizon twilight scatter tinted by lunar extinction
+          if (uMoonGlow > 0.005 && elev > -0.02) {
             float moonDot = max(dot(dir, normalize(uMoonDir)), 0.0);
-            float moonHalo = pow(moonDot, 34.0) * 0.32 * uMoonGlow * smoothstep(-0.02, 0.05, elev);
-            col += vec3(0.68, 0.78, 0.98) * moonHalo;
+            float moonHalo = pow(moonDot, 36.0) * 0.20 * uMoonGlow * smoothstep(-0.02, 0.05, elev);
+            vec3 haloTint = mix(vec3(0.56, 0.68, 0.94), vec3(0.96, 0.72, 0.48), 1.0 - clamp(uMoonExtinctionRgb.b / max(0.01, uMoonExtinctionRgb.r), 0.0, 1.0));
+            col += haloTint * moonHalo;
           }
 
-          // Procedural Galactic Milky Way band + Great Rift dust lanes above horizon
+          // Procedural Galactic Milky Way band + Great Rift dust lanes + fine unresolved star-cloud sheen
           if (uMilkyWayVis > 0.01 && elev > 0.0) {
             vec3 gal = normalize(uWorldToGalMat * dir);
             float galLat = abs(gal.z);
-            float band = exp(-galLat * galLat * 26.0);
-            float coreBulge = pow(max(gal.x, 0.0) * 0.5 + 0.5, 2.6) * exp(-galLat * galLat * 9.0);
-            float mwMask = (band * 0.78 + coreBulge * 0.55) * smoothstep(0.0, 0.08, elev);
+            float band = exp(-galLat * galLat * 24.0);
+            float coreBulge = pow(max(gal.x, 0.0) * 0.5 + 0.5, 2.5) * exp(-galLat * galLat * 8.5);
+            float winterArm = exp(-galLat * galLat * 14.0) * (0.62 + 0.38 * smoothstep(-1.0, 0.4, gal.x));
+            float mwMask = (band * 0.85 + coreBulge * 0.65 + winterArm * 0.22) * smoothstep(0.0, 0.06, elev);
 
             if (mwMask > 0.01) {
               float starCloud = uShaderQuality > 0.5
-                ? mwFbm(gal * 5.2)
+                ? mwFbm(gal * 5.6)
                 : mwNoise3(gal * 4.5);
-              float dustLane = uShaderQuality > 0.5
-                ? smoothstep(0.32, 0.68, mwNoise3(gal * 9.5 + vec3(3.1, 1.4, -2.2)))
+              float fineClouds = uShaderQuality > 0.5
+                ? mwNoise3(gal * 19.0 + vec3(2.1, -5.4, 3.3))
                 : 0.5;
-              float riftCenter = exp(-pow(gal.z / 0.045, 2.0)) * (0.45 + 0.55 * max(gal.x, 0.0));
-              float absorption = 1.0 - riftCenter * (0.35 + 0.55 * dustLane);
+              float dustLane = uShaderQuality > 0.5
+                ? smoothstep(0.28, 0.68, mwNoise3(gal * 10.5 + vec3(3.1, 1.4, -2.2)))
+                : 0.5;
+              float riftCenter = exp(-pow(gal.z / 0.042, 2.0)) * (0.48 + 0.52 * max(gal.x, 0.0));
+              float absorption = 1.0 - riftCenter * (0.45 + 0.50 * dustLane);
+
+              // Delicate unresolved starlight grain inside Milky Way clouds
+              float microSparkle = 0.88 + 0.24 * mwHash3(floor(gal * 340.0));
 
               float moonWash = 1.0;
               if (uMoonGlow > 0.01) {
                 float mDot = max(dot(dir, normalize(uMoonDir)), 0.0);
-                moonWash = 1.0 - smoothstep(0.86, 1.0, mDot) * uMoonGlow * 0.72;
+                moonWash = 1.0 - smoothstep(0.84, 1.0, mDot) * uMoonGlow * 0.78;
               }
 
-              vec3 armColor = vec3(0.16, 0.23, 0.38);
-              vec3 coreColor = vec3(0.42, 0.34, 0.28);
-              vec3 mwColor = mix(armColor, coreColor, clamp(coreBulge * 1.3, 0.0, 1.0));
-              float intensity = mwMask * (0.45 + 0.95 * starCloud) * absorption * moonWash * uMilkyWayVis;
-              col += mwColor * intensity * 0.38;
+              vec3 armColor = vec3(0.045, 0.082, 0.165);
+              vec3 coreColor = vec3(0.165, 0.132, 0.105);
+              vec3 mwColor = mix(armColor, coreColor, clamp(coreBulge * 1.25, 0.0, 1.0));
+              float intensity = mwMask * (0.38 + 0.90 * starCloud) * (0.72 + 0.56 * fineClouds) * microSparkle * absorption * moonWash * uMilkyWayVis;
+              col += mwColor * intensity * 0.42;
             }
           }
 
@@ -1145,22 +1536,34 @@ export class TerrainEngine {
       fog: false,
       vertexShader: `
         uniform vec3 uMoonDir;
+        uniform vec3 uMoonRight;
+        uniform vec3 uMoonUp;
         uniform float uMoonSize;
         varying vec2 vDiscUv;
+        varying vec3 vWorldDir;
         void main() {
           vDiscUv = position.xy * 2.0;
-          vec4 mvCenter = modelViewMatrix * vec4(uMoonDir * 27000.0, 1.0);
-          mvCenter.xy += position.xy * uMoonSize;
-          gl_Position = projectionMatrix * mvCenter;
+          vec3 worldPos = uMoonDir * 27000.0
+            + uMoonRight * (position.x * uMoonSize)
+            + uMoonUp * (position.y * uMoonSize);
+          vWorldDir = normalize(worldPos);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(worldPos, 1.0);
         }
       `,
       fragmentShader: `
         uniform vec3 uSunDir;
         uniform vec3 uMoonDir;
-        uniform float uMoonExtinction;
+        uniform vec3 uMoonRight;
+        uniform vec3 uMoonUp;
+        uniform vec3 uMoonExtinctionRgb;
         uniform float uMoonIllum;
         uniform float uMoonVis;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uSunGlow;
+        uniform float uHorizonSin;
         varying vec2 vDiscUv;
+        varying vec3 vWorldDir;
 
         float lunarHash(vec3 p) {
           p = fract(p * vec3(0.1031, 0.1030, 0.0973));
@@ -1187,40 +1590,94 @@ export class TerrainEngine {
           );
         }
 
+        float lunarFbm(vec3 p) {
+          float v = lunarNoise(p) * 0.55;
+          v += lunarNoise(p * 2.13 + vec3(4.2, -3.1, 1.7)) * 0.28;
+          v += lunarNoise(p * 4.61 - vec3(2.8, 5.4, 3.9)) * 0.17;
+          return v;
+        }
+
+        float mareBasin(vec2 uv, vec2 center, vec2 radii, float angle) {
+          vec2 d = uv - center;
+          float ca = cos(angle), sa = sin(angle);
+          vec2 r = vec2(ca * d.x + sa * d.y, -sa * d.x + ca * d.y) / radii;
+          return exp(-dot(r, r));
+        }
+
         void main() {
           float r2 = dot(vDiscUv, vDiscUv);
           if (r2 > 1.0) discard;
           vec3 mDir = normalize(uMoonDir);
-          if (mDir.y <= -0.015 || uMoonExtinction <= 0.005 || uMoonVis <= 0.01) discard;
+          float maxExt = max(uMoonExtinctionRgb.r, max(uMoonExtinctionRgb.g, uMoonExtinctionRgb.b));
+          if (mDir.y - uHorizonSin <= -0.025 || maxExt <= 0.004 || uMoonVis <= 0.01) discard;
 
           float z = sqrt(1.0 - r2);
-          vec3 forward = -mDir;
-          vec3 refUp = abs(forward.y) > 0.96 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-          vec3 right = normalize(cross(refUp, forward));
-          vec3 up = cross(forward, right);
+          // Selenographic surface normal in Moon-fixed frame (+X = Selenographic East, +Y = Lunar North, +Z = Sub-Earth)
+          vec3 selenoN = normalize(vec3(vDiscUv.x, vDiscUv.y, z));
+          // World-space surface normal aligned with exact observer horizon & parallactic orientation
+          vec3 sphereN = normalize(uMoonRight * vDiscUv.x + uMoonUp * vDiscUv.y - mDir * z);
 
-          vec3 sphereN = normalize(right * vDiscUv.x + up * vDiscUv.y + forward * z);
+          // Realistic near-side lunar maria layout + highland contrast & crater rays
+          vec2 suv = selenoN.xy;
+          float mariaMask = 0.0;
+          mariaMask = max(mariaMask, mareBasin(suv, vec2(-0.22,  0.34), vec2(0.28, 0.24),  0.2) * 0.90); // Imbrium
+          mariaMask = max(mariaMask, mareBasin(suv, vec2( 0.22,  0.28), vec2(0.20, 0.18), -0.2) * 0.85); // Serenitatis
+          mariaMask = max(mariaMask, mareBasin(suv, vec2( 0.34,  0.04), vec2(0.22, 0.18),  0.3) * 0.88); // Tranquillitatis
+          mariaMask = max(mariaMask, mareBasin(suv, vec2( 0.62,  0.24), vec2(0.11, 0.10),  0.1) * 0.92); // Crisium
+          mariaMask = max(mariaMask, mareBasin(suv, vec2( 0.56, -0.08), vec2(0.16, 0.16), -0.3) * 0.82); // Fecunditatis
+          mariaMask = max(mariaMask, mareBasin(suv, vec2( 0.30, -0.22), vec2(0.14, 0.13),  0.0) * 0.78); // Nectaris
+          mariaMask = max(mariaMask, mareBasin(suv, vec2(-0.56,  0.10), vec2(0.26, 0.38), -0.25) * 0.90); // Oceanus Procellarum
+          mariaMask = max(mariaMask, mareBasin(suv, vec2(-0.42, -0.30), vec2(0.16, 0.14),  0.15) * 0.78); // Humorum/Nubium
 
-          // Procedural lunar maria & highland albedo
-          float maria = lunarNoise(sphereN * 3.2) * 0.65 + lunarNoise(sphereN * 7.8) * 0.35;
-          float craters = lunarNoise(sphereN * 18.0);
-          float albedo = mix(0.46, 0.92, smoothstep(0.32, 0.68, maria)) * (0.90 + 0.16 * craters);
+          float detail = lunarFbm(selenoN * 6.5);
+          float craters = lunarNoise(selenoN * 22.0);
+          float mariaMod = clamp(mariaMask * (0.68 + 0.64 * detail), 0.0, 1.0);
+          float highlandAlbedo = 0.82 + 0.18 * detail;
+          float mareAlbedo = 0.40 + 0.14 * craters;
+          float albedo = mix(highlandAlbedo, mareAlbedo, smoothstep(0.18, 0.72, mariaMod));
 
-          // Physical 3D solar illumination across lunar sphere
-          float ndl = max(dot(sphereN, normalize(uSunDir)), 0.0);
-          float lit = smoothstep(0.0, 0.08, ndl) * (0.28 + 0.72 * pow(ndl, 0.65));
-          float earthshine = 0.045 * (1.0 - uMoonIllum);
-          float limb = mix(0.76, 1.0, sqrt(z));
+          // Bright Tycho & Copernicus highland crater ejecta accents
+          float tychoDist = length(suv - vec2(-0.14, -0.62));
+          float copernicusDist = length(suv - vec2(-0.30,  0.14));
+          albedo += exp(-tychoDist * 14.0) * 0.14 + exp(-copernicusDist * 18.0) * 0.08;
+          albedo *= 0.92 + 0.12 * craters;
+
+          // Physical Lommel-Seeliger + subtle Lambertian lunar regolith scattering + opposition surge
+          vec3 sDir = normalize(uSunDir);
+          float mu0 = max(dot(sphereN, sDir), 0.0);
+          float mu = max(z, 0.0);
+          float lommel = mu0 / (mu0 + mu + 0.085);
+          float terminatorSoft = smoothstep(0.0, 0.04, mu0);
+          float oppSurge = 1.0 + 0.22 * pow(uMoonIllum, 4.0);
+          float sunlit = terminatorSoft * mix(lommel * 1.65, mu0, 0.16) * oppSurge;
+
+          // Subtle cool earthshine on the unlit limb (strongest near New Moon, attenuated in bright daylight)
+          float earthshineStrength = 0.032 * (1.0 - 0.85 * uMoonIllum);
+          vec3 earthshine = vec3(0.76, 0.85, 1.0) * albedo * earthshineStrength;
+
+          // Foreground sky radiance at Moon direction so unlit limb blends seamlessly in daytime/twilight
+          vec3 dir = normalize(vWorldDir);
+          float elev = clamp(dir.y - uHorizonSin, -0.25, 1.0);
+          float sunRelY = sDir.y - uHorizonSin;
+          float nightFactor = 1.0 - smoothstep(-0.14, 0.08, sunRelY);
+          float gradPow = mix(0.48, 0.24, nightFactor);
+          vec3 skyBg = mix(uSkyHorizon, uSkyZenith, pow(max(elev, 0.0), gradPow));
+          float sunDot = max(dot(dir, sDir), 0.0);
+          float sunWrap = clamp(dot(dir, sDir) * 0.52 + 0.48, 0.0, 1.0);
+          float horizonBand = pow(1.0 - max(elev, 0.0), 2.5);
+          float sunVis = smoothstep(-0.24, 0.12, sunRelY);
+          float broadScatter = (pow(sunDot, 3.6) * 0.55 + pow(sunWrap, 2.2) * 0.35) * horizonBand * sunVis;
+          skyBg = mix(skyBg, uSunGlow, clamp(broadScatter, 0.0, 0.85));
+
+          // Chromatic Rayleigh/aerosol atmospheric extinction (dims & reddens near 0° horizon)
+          float skyLum = dot(skyBg, vec3(0.3, 0.59, 0.11));
+          float dayEarthshineFade = 1.0 - smoothstep(0.04, 0.25, skyLum);
+          vec3 lunarSurface = (vec3(1.0, 0.98, 0.94) * albedo * sunlit * 1.55 + earthshine * dayEarthshineFade) * uMoonExtinctionRgb;
+
           float edgeAA = smoothstep(1.0, 0.92, sqrt(r2));
+          vec3 finalCol = skyBg + lunarSurface * uMoonVis;
 
-          // Warm horizon reddening at low altitude
-          float lowAlt = 1.0 - smoothstep(0.0, 0.22, mDir.y);
-          vec3 lunarTint = mix(vec3(0.96, 0.95, 0.92), vec3(1.0, 0.76, 0.56), lowAlt * 0.65);
-
-          vec3 color = lunarTint * albedo * (lit * 1.45 + earthshine) * limb;
-          float alpha = edgeAA * uMoonExtinction * uMoonVis;
-
-          gl_FragColor = vec4(color, alpha);
+          gl_FragColor = vec4(finalCol, edgeAA);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }
@@ -1228,7 +1685,7 @@ export class TerrainEngine {
     });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.frustumCulled = false;
-    mesh.renderOrder = -8;
+    mesh.renderOrder = -7;
     return mesh;
   }
 
@@ -1257,56 +1714,150 @@ export class TerrainEngine {
         uniform float uStarVis;
         uniform float uPixelRatio;
         uniform float uShaderQuality;
+        uniform float uHorizonSin;
+        uniform float uElevationScale;
         varying vec3 vColor;
-        varying float vAlpha;
+        varying float vBright;
 
         void main() {
           vec3 worldDir = normalize((modelMatrix * vec4(position, 0.0)).xyz);
-          if (worldDir.y <= 0.002 || uStarVis <= 0.005) {
-            vAlpha = 0.0;
+          float relY = worldDir.y - uHorizonSin;
+          if (relY <= -0.004 || uStarVis <= 0.005) {
+            vBright = 0.0;
             vColor = aColor;
             gl_PointSize = 0.0;
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
             return;
           }
 
-          float extinction = smoothstep(0.002, 0.14, worldDir.y);
-          float flux = clamp(pow(10.0, -0.34 * (aMag - 1.2)), 0.08, 1.65);
+          float sinAlt = max(relY, 0.004);
+          float airmass = (1.0 / (sinAlt + 0.04)) * uElevationScale;
+          float horizonFade = smoothstep(-0.002, 0.045, relY);
+          vec3 rgbExt = exp(-vec3(0.085, 0.145, 0.265) * max(0.0, airmass - uElevationScale));
+          float flux = clamp(pow(10.0, -0.36 * (aMag - 1.35)), 0.022, 3.6);
 
           float twinkle = 1.0;
           if (uShaderQuality > 0.5) {
             float rate = 2.4 + fract(aSeed) * 2.6;
-            float airDepth = 1.0 - worldDir.y * 0.55;
+            float airDepth = 1.0 - clamp(relY, 0.0, 1.0) * 0.6;
             twinkle = 1.0 + 0.18 * airDepth * sin(uTime * rate + aSeed * 19.0);
           }
 
-          vColor = aColor;
-          vAlpha = flux * extinction * twinkle * uStarVis;
+          vColor = aColor * rgbExt;
+          vBright = flux * horizonFade * twinkle * uStarVis;
 
-          float basePx = clamp(3.75 - aMag * 0.48, 1.35, 6.4);
+          float basePx = clamp(4.2 - aMag * 0.52, 1.35, 6.8);
           gl_PointSize = basePx * uPixelRatio;
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }
       `,
       fragmentShader: `
         varying vec3 vColor;
-        varying float vAlpha;
+        varying float vBright;
 
         void main() {
-          if (vAlpha <= 0.003) discard;
+          if (vBright <= 0.003) discard;
           vec2 c = gl_PointCoord * 2.0 - 1.0;
           float r2 = dot(c, c);
           if (r2 > 1.0) discard;
-          float profile = exp(-r2 * 4.8) + 0.45 * exp(-r2 * 16.0);
-          gl_FragColor = vec4(vColor * profile * vAlpha, profile * vAlpha);
+          float core = exp(-r2 * 11.5);
+          float halo = exp(-r2 * 3.0) * 0.28;
+          float profile = clamp(core + halo, 0.0, 1.0);
+          gl_FragColor = vec4(vColor * vBright * (0.65 + 0.85 * core), profile);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
     });
 
     const pts = new THREE.Points(geo, mat);
     pts.frustumCulled = false;
-    pts.renderOrder = -7;
+    pts.renderOrder = -9;
     return pts;
+  }
+
+  private createPlanetField(): {
+    points: THREE.Points;
+    posAttr: THREE.BufferAttribute;
+    colAttr: THREE.BufferAttribute;
+    magAttr: THREE.BufferAttribute;
+  } {
+    const count = 5;
+    const positions = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 3);
+    const mags = new Float32Array(count);
+
+    const geo = new THREE.BufferGeometry();
+    const posAttr = new THREE.BufferAttribute(positions, 3);
+    const colAttr = new THREE.BufferAttribute(colors, 3);
+    const magAttr = new THREE.BufferAttribute(mags, 1);
+    geo.setAttribute('position', posAttr);
+    geo.setAttribute('aColor', colAttr);
+    geo.setAttribute('aMag', magAttr);
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uStarVis: this.starUniforms.uStarVis,
+        uPixelRatio: this.starUniforms.uPixelRatio,
+        uHorizonSin: this.starUniforms.uHorizonSin,
+      },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      fog: false,
+      vertexShader: `
+        attribute vec3 aColor;
+        attribute float aMag;
+        uniform float uStarVis;
+        uniform float uPixelRatio;
+        uniform float uHorizonSin;
+        varying vec3 vColor;
+        varying float vBright;
+
+        void main() {
+          vec3 worldDir = normalize(position);
+          float relY = worldDir.y - uHorizonSin;
+          if (relY <= -0.005 || uStarVis <= 0.005 || length(aColor) <= 0.001) {
+            vBright = 0.0;
+            vColor = vec3(0.0);
+            gl_PointSize = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+          float horizonFade = smoothstep(-0.003, 0.035, relY);
+          // Bright naked-eye planets (Venus -4, Jupiter -2.5, Mars -1.5..+1.5) shine through early twilight
+          float planetVis = smoothstep(0.0, 0.25, uStarVis + clamp(0.18 - aMag * 0.04, 0.0, 0.22));
+          float flux = clamp(pow(10.0, -0.34 * (aMag - 1.5)), 0.35, 5.5);
+          vColor = aColor;
+          vBright = flux * horizonFade * planetVis;
+          float basePx = clamp(5.2 - aMag * 0.55, 2.8, 8.2);
+          gl_PointSize = basePx * uPixelRatio;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vColor;
+        varying float vBright;
+
+        void main() {
+          if (vBright <= 0.003) discard;
+          vec2 c = gl_PointCoord * 2.0 - 1.0;
+          float r2 = dot(c, c);
+          if (r2 > 1.0) discard;
+          float core = exp(-r2 * 13.0);
+          float halo = exp(-r2 * 3.4) * 0.34;
+          float profile = clamp(core + halo, 0.0, 1.0);
+          gl_FragColor = vec4(vColor * vBright * (0.75 + 0.9 * core), profile);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+    });
+
+    const points = new THREE.Points(geo, mat);
+    points.frustumCulled = false;
+    points.renderOrder = -9;
+    return { points, posAttr, colAttr, magAttr };
   }
 
   private createConstellations(catalog: ReturnType<typeof buildStarCatalogBuffers>): {
@@ -1334,9 +1885,10 @@ export class TerrainEngine {
       fragmentShader: `
         uniform float uStarVis;
         uniform vec3 uLineColor;
+        uniform float uHorizonSin;
         varying float vWorldY;
         void main() {
-          float horMask = smoothstep(0.005, 0.09, vWorldY);
+          float horMask = smoothstep(0.005, 0.09, vWorldY - uHorizonSin);
           float alpha = horMask * uStarVis * 0.42;
           if (alpha <= 0.01) discard;
           gl_FragColor = vec4(uLineColor, alpha);
@@ -1345,7 +1897,7 @@ export class TerrainEngine {
     });
     const lines = new THREE.LineSegments(geo, lineMat);
     lines.frustumCulled = false;
-    lines.renderOrder = -6;
+    lines.renderOrder = -8;
     group.add(lines);
 
     const sprites: Array<{ sprite: THREE.Sprite; eqjDir: [number, number, number] }> = [];
@@ -1401,12 +1953,14 @@ export class TerrainEngine {
     }
     const m = this.atmState.eqjToWorldMat3;
     const vis = this.atmState.starVisibility;
+    const hSin = Math.sin((this.atmState.horizonDipDeg * Math.PI) / 180);
     for (let i = 0; i < this.constellationSprites.length; i++) {
       const entry = this.constellationSprites[i];
       const wy = m[3] * entry.eqjDir[0] + m[4] * entry.eqjDir[1] + m[5] * entry.eqjDir[2];
-      if (wy > 0.06) {
+      const relY = wy - hSin;
+      if (relY > 0.06) {
         entry.sprite.visible = true;
-        const horFade = clamp((wy - 0.06) / 0.14, 0, 1);
+        const horFade = clamp((relY - 0.06) / 0.14, 0, 1);
         (entry.sprite.material as THREE.SpriteMaterial).opacity = 0.75 * vis * horFade;
       } else {
         entry.sprite.visible = false;
@@ -1414,18 +1968,82 @@ export class TerrainEngine {
     }
   }
 
+  /**
+   * Samples loaded DEM terrain along horizontal direction (dx, dz) to find the highest
+   * surrounding mountain ridge elevation angle in degrees (for realistic mountain shadow occlusion).
+   */
+  private sampleTerrainHorizonAngleDeg(dirX: number, dirZ: number): number | undefined {
+    if (!this.ready || this.chunks.size === 0) return undefined;
+    const hLen = Math.hypot(dirX, dirZ);
+    if (hLen < 1e-4) return undefined;
+    const nx = dirX / hLen;
+    const nz = dirZ / hLen;
+    const px = this.player.pos.x;
+    const py = this.player.pos.y;
+    const pz = this.player.pos.z;
+
+    let maxDeg = -10;
+    let sampled = false;
+    let dist = 45;
+    for (let i = 0; i < 16; i++) {
+      const h = this.heightAt(px + nx * dist, pz + nz * dist);
+      if (h !== null) {
+        sampled = true;
+        const ang = (Math.atan2(h - py, dist) * 180) / Math.PI;
+        if (ang > maxDeg) maxDeg = ang;
+      }
+      dist *= 1.38;
+    }
+    return sampled ? clamp(maxDeg, -8, 65) : undefined;
+  }
+
   private applyAtmosphere(): void {
-    const atm = computeAtmosphereState(
+    const elevM = Math.max(0, this.player.pos.y - EYE_HEIGHT);
+    // First compute ephemeris directions, then evaluate local terrain ridge occlusion along Sun & Moon azimuths
+    const pre = computeAtmosphereState(
       {
         dateMs: this.dateMs,
-        lat: this.centerLat,
-        lon: this.centerLon,
-        elevationM: Math.max(0, this.player.pos.y - EYE_HEIGHT),
+        latitude: this.centerLat,
+        longitude: this.centerLon,
+        elevation: elevM,
         weather: this.weather,
       },
       this.atmState
     );
+
+    const sunHorDeg =
+      pre.sunElevationDeg > -5 && pre.sunElevationDeg < 55
+        ? this.sampleTerrainHorizonAngleDeg(pre.sunDir[0], pre.sunDir[2])
+        : undefined;
+    const moonHorDeg =
+      pre.moonElevationDeg > -5 && pre.moonElevationDeg < 55
+        ? this.sampleTerrainHorizonAngleDeg(pre.moonDir[0], pre.moonDir[2])
+        : undefined;
+
+    const atm =
+      sunHorDeg !== undefined || moonHorDeg !== undefined
+        ? computeAtmosphereState(
+            {
+              dateMs: this.dateMs,
+              latitude: this.centerLat,
+              longitude: this.centerLon,
+              elevation: elevM,
+              sunTerrainHorizonDeg: sunHorDeg,
+              moonTerrainHorizonDeg: moonHorDeg,
+              weather: this.weather,
+            },
+            this.atmState
+          )
+        : pre;
+
     this.timeHours = atm.timeHours;
+    this.lastHorizonEvalPos[0] = this.player.pos.x;
+    this.lastHorizonEvalPos[1] = this.player.pos.y;
+    this.lastHorizonEvalPos[2] = this.player.pos.z;
+    this.lastHorizonEvalMs = performance.now();
+
+    const horizonSin = Math.sin((atm.horizonDipDeg * Math.PI) / 180);
+    const elevScale = Math.exp(-Math.max(0, elevM) / 8500);
 
     const bg = this.scene.background as THREE.Color;
     bg.setRGB(atm.fogColor[0], atm.fogColor[1], atm.fogColor[2]);
@@ -1438,11 +2056,17 @@ export class TerrainEngine {
     const moonClear = this.weather === 'clear' ? 1.0 : this.weather === 'overcast' ? 0.25 : 0.12;
     const moonGlow = atm.moonIllumination * atm.moonExtinction * moonClear;
     this.skyUniforms.uMoonGlow.value = moonGlow;
+    this.skyUniforms.uMoonExtinctionRgb.value.set(
+      atm.moonExtinctionRgb[0],
+      atm.moonExtinctionRgb[1],
+      atm.moonExtinctionRgb[2]
+    );
     this.skyUniforms.uSkyZenith.value.setRGB(atm.skyZenith[0], atm.skyZenith[1], atm.skyZenith[2]);
     this.skyUniforms.uSkyHorizon.value.setRGB(atm.skyHorizon[0], atm.skyHorizon[1], atm.skyHorizon[2]);
     this.skyUniforms.uSunGlow.value.setRGB(atm.sunGlowColor[0], atm.sunGlowColor[1], atm.sunGlowColor[2]);
     this.skyUniforms.uSunDisc.value = atm.sunDiscIntensity;
-    this.skyUniforms.uMilkyWayVis.value = atm.milkyWayVisibility;
+    this.skyUniforms.uHorizonSin.value = horizonSin;
+    this.skyUniforms.uMilkyWayVis.value = atm.milkyWayVisibility * this.milkyWayIntensity;
 
     const g = atm.worldToGalacticMat3;
     this.skyUniforms.uWorldToGalMat.value.set(
@@ -1460,28 +2084,558 @@ export class TerrainEngine {
     );
     this.equatorialFrameGroup.matrixWorldNeedsUpdate = true;
 
-    this.moonUniforms.uMoonExtinction.value = atm.moonExtinction;
+    // True angular apparent diameter at distance 27000 (with optional 3.5x clarity aid)
+    const moonDiamRad = (atm.moonAngularDiamDeg * Math.PI) / 180;
+    const trueMoonWorldDiam = 2 * 27000 * Math.tan(moonDiamRad * 0.5);
+    this.moonUniforms.uMoonSize.value = trueMoonWorldDiam * (this.moonClarityAid ? 3.5 : 1.0);
+    this.moonUniforms.uMoonRight.value.set(atm.moonRight[0], atm.moonRight[1], atm.moonRight[2]).normalize();
+    this.moonUniforms.uMoonUp.value.set(atm.moonUp[0], atm.moonUp[1], atm.moonUp[2]).normalize();
+    this.moonUniforms.uMoonExtinctionRgb.value.set(
+      atm.moonExtinctionRgb[0],
+      atm.moonExtinctionRgb[1],
+      atm.moonExtinctionRgb[2]
+    );
     this.moonUniforms.uMoonIllum.value = atm.moonIllumination;
     this.moonUniforms.uMoonVis.value = moonClear;
-    this.moonMesh.visible = atm.moonElevationDeg > -1.0 && moonClear > 0.05;
+    this.moonUniforms.uHorizonSin.value = horizonSin;
+    this.moonMesh.visible = atm.moonElevationDeg > atm.horizonDipDeg - 1.0 && moonClear > 0.05;
 
     this.starUniforms.uStarVis.value = atm.starVisibility;
+    this.starUniforms.uHorizonSin.value = horizonSin;
+    this.starUniforms.uElevationScale.value = elevScale;
     this.starPoints.visible = atm.starVisibility > 0.005;
+
+    // Update naked-eye planetary positions, magnitudes & horizon extinction (zero-GC)
+    const pPosArr = this.planetPosAttr.array as Float32Array;
+    const pColArr = this.planetColAttr.array as Float32Array;
+    const pMagArr = this.planetMagAttr.array as Float32Array;
+    for (let i = 0; i < atm.planets.length; i++) {
+      const p = atm.planets[i];
+      pPosArr[i * 3] = p.worldDir[0] * 26400;
+      pPosArr[i * 3 + 1] = p.worldDir[1] * 26400;
+      pPosArr[i * 3 + 2] = p.worldDir[2] * 26400;
+      if (p.visible) {
+        pColArr[i * 3] = p.color[0] * p.extinctionRgb[0];
+        pColArr[i * 3 + 1] = p.color[1] * p.extinctionRgb[1];
+        pColArr[i * 3 + 2] = p.color[2] * p.extinctionRgb[2];
+      } else {
+        pColArr[i * 3] = 0;
+        pColArr[i * 3 + 1] = 0;
+        pColArr[i * 3 + 2] = 0;
+      }
+      pMagArr[i] = p.mag;
+    }
+    this.planetPosAttr.needsUpdate = true;
+    this.planetColAttr.needsUpdate = true;
+    this.planetMagAttr.needsUpdate = true;
+    this.planetPoints.visible = atm.starVisibility > 0.005;
+
     this.constellationUniforms.uStarVis.value = atm.starVisibility;
+    this.constellationUniforms.uHorizonSin.value = horizonSin;
     this.updateConstellationSprites();
 
     this._lightDir.set(atm.lightDir[0], atm.lightDir[1], atm.lightDir[2]).normalize();
     this.foliageUniforms.uSunDir.value.copy(this.skyUniforms.uSunDir.value);
     this.foliageUniforms.uSunGlow.value.copy(this.skyUniforms.uSunGlow.value);
 
+    this.terrainUniforms.uSunDirectVis.value = atm.sunDirectVisibility;
+    this.terrainUniforms.uMoonDir.value.copy(this.skyUniforms.uMoonDir.value);
+    this.terrainUniforms.uMoonLightColor.value.setRGB(
+      atm.moonLightColor[0],
+      atm.moonLightColor[1],
+      atm.moonLightColor[2]
+    );
+    this.terrainUniforms.uMoonLightFactor.value = atm.moonLightIntensity;
+
     this.sunLight.color.setRGB(atm.sunLightColor[0], atm.sunLightColor[1], atm.sunLightColor[2]);
     this.sunLight.intensity = atm.sunLightIntensity;
     this.hemiLight.color.setRGB(atm.hemiSkyColor[0], atm.hemiSkyColor[1], atm.hemiSkyColor[2]);
     this.hemiLight.groundColor.setRGB(atm.hemiGroundColor[0], atm.hemiGroundColor[1], atm.hemiGroundColor[2]);
     this.hemiLight.intensity = atm.hemiIntensity;
-    this.fillLight.intensity = atm.isNight ? 0.12 : 0.28;
+    this.fillLight.intensity = atm.isNight ? 0.02 + atm.moonLightIntensity * 0.14 : 0.28;
 
+    this.applyCloudAtmosphere();
     this.updateSunShadowFrustum();
+  }
+
+  private updateTerrainBoundsFromChunks(): void {
+    let minH = Infinity;
+    let maxH = -Infinity;
+    let sum = 0;
+    let count = 0;
+    for (const c of this.chunks.values()) {
+      const grid = c.H2 ?? c.H;
+      if (!grid) continue;
+      for (let j = 0; j < TILE_RES; j += 8) {
+        const row = j * TILE_RES;
+        for (let i = 0; i < TILE_RES; i += 8) {
+          const h = grid[row + i];
+          if (!Number.isFinite(h)) continue;
+          if (h < minH) minH = h;
+          if (h > maxH) maxH = h;
+          sum += h;
+          count++;
+        }
+      }
+    }
+    if (count > 0) {
+      this.terrainMinM = minH;
+      this.terrainMaxM = maxH;
+      this.terrainMeanM = sum / count;
+      this.hasTerrainBounds = true;
+      this.applyCloudSettings();
+    }
+  }
+
+  private applyCloudSettings(): void {
+    const preset = CLOUD_REGIME_PRESETS[this.cloudRegime];
+    const qCfg = CLOUD_QUALITY_PRESETS[this.cloudQuality];
+    const bounds = computeCloudLayerBounds({
+      terrainMinM: this.hasTerrainBounds ? this.terrainMinM : 200,
+      terrainMeanM: this.hasTerrainBounds ? this.terrainMeanM : 600,
+      terrainMaxM: this.hasTerrainBounds ? this.terrainMaxM : 1200,
+      regime: this.cloudRegime,
+      altitudeOffsetM: this.cloudAltitudeOffsetM,
+    });
+    this.cloudBaseY = bounds.cloudBaseY;
+    this.cloudTopY = bounds.cloudTopY;
+    this.cloudCirrusY = bounds.cirrusBaseY;
+
+    const wind = computeCloudWindVector(this.cloudWindSpeedMps, this.cloudWindDirDeg);
+    const stormBoost = this.weather === 'overcast' ? 0.16 : this.weather === 'rain' || this.weather === 'snow' ? 0.24 : 0;
+    const effectiveCoverage = clamp(this.cloudCoverage + stormBoost * (1 - this.cloudCoverage * 0.45), 0, 1);
+
+    this.cloudUniforms.uCloudBaseY.value = this.cloudBaseY;
+    this.cloudUniforms.uCloudTopY.value = this.cloudTopY;
+    this.cloudUniforms.uCirrusBaseY.value = this.cloudCirrusY;
+    this.cloudUniforms.uWindShear.value.set(wind.shearX, wind.shearZ);
+    this.cloudUniforms.uCloudCover.value = effectiveCoverage;
+    this.cloudUniforms.uDensityMult.value = preset.densityMult * (1 + stormBoost * 0.65);
+    this.cloudUniforms.uTowerBias.value = preset.towerBias;
+    this.cloudUniforms.uAnvilSpread.value = preset.anvilSpread;
+    this.cloudUniforms.uCloudTypeRatio.value = preset.cloudTypeRatio;
+    this.cloudUniforms.uCirrusAmount.value =
+      this.weather === 'rain' || this.weather === 'snow' ? preset.cirrusAmount * 0.35 : preset.cirrusAmount;
+    this.cloudUniforms.uDetailStrength.value = qCfg.detailStrength;
+    this.cloudUniforms.uMaxSteps.value = qCfg.maxSteps;
+    this.cloudUniforms.uLightSteps.value = qCfg.lightSteps;
+
+    this.terrainUniforms.uCloudCover.value = effectiveCoverage;
+    this.terrainUniforms.uCloudBaseY.value = this.cloudBaseY;
+  }
+
+  private applyCloudAtmosphere(): void {
+    this.applyCloudSettings();
+    const qCfg = CLOUD_QUALITY_PRESETS[this.cloudQuality];
+    const godRaysActive = this.cloudGodRaysEnabled && qCfg.godRaysEnabled;
+    const cl = computeCloudLightingState(this.atmState, godRaysActive);
+
+    this.cloudUniforms.uLightDir.value.set(
+      cl.primaryLightDir[0],
+      cl.primaryLightDir[1],
+      cl.primaryLightDir[2]
+    ).normalize();
+    this.cloudUniforms.uLightColor.value.setRGB(
+      cl.primaryLightColor[0],
+      cl.primaryLightColor[1],
+      cl.primaryLightColor[2]
+    );
+    this.cloudUniforms.uLightIntensity.value = cl.primaryLightIntensity;
+    this.cloudUniforms.uAmbientSky.value.setRGB(
+      cl.ambientSkyColor[0],
+      cl.ambientSkyColor[1],
+      cl.ambientSkyColor[2]
+    );
+    this.cloudUniforms.uAmbientGround.value.setRGB(
+      cl.ambientGroundColor[0],
+      cl.ambientGroundColor[1],
+      cl.ambientGroundColor[2]
+    );
+    this.cloudUniforms.uHorizonColor.value.setRGB(
+      cl.horizonHazeColor[0],
+      cl.horizonHazeColor[1],
+      cl.horizonHazeColor[2]
+    );
+    this.cloudUniforms.uCirrusColor.value.setRGB(
+      cl.cirrusColor[0],
+      cl.cirrusColor[1],
+      cl.cirrusColor[2]
+    );
+    this.cloudUniforms.uFogDensity.value = this.atmState.fogDensity;
+
+    this.compositeUniforms.uGodRayStrength.value = cl.godRayStrength;
+    this.compositeUniforms.uGodRayColor.value.setRGB(
+      this.atmState.sunGlowColor[0],
+      this.atmState.sunGlowColor[1],
+      this.atmState.sunGlowColor[2]
+    );
+
+    const effectiveCover = this.cloudUniforms.uCloudCover.value;
+    this.terrainUniforms.uCloudShadowStrength.value =
+      cl.groundShadowStrength * clamp(effectiveCover * 1.15, 0, 1);
+  }
+
+  private createCloudRaymarchMaterial(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      uniforms: this.cloudUniforms,
+      depthTest: false,
+      depthWrite: false,
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: `
+        precision highp float;
+        precision highp sampler3D;
+
+        layout(location = 0) out vec4 fragColor;
+
+        uniform sampler2D tSceneDepth;
+        uniform sampler3D uShapeTex;
+        uniform sampler3D uDetailTex;
+        uniform sampler2D uWeatherTex;
+        uniform vec3 uCamRight;
+        uniform vec3 uCamUp;
+        uniform vec3 uCamForward;
+        uniform vec3 uCamPos;
+        uniform float uTanHalfFov;
+        uniform float uAspect;
+        uniform float uCamNear;
+        uniform float uCamFar;
+        uniform vec2 uCloudRes;
+        uniform float uCloudBaseY;
+        uniform float uCloudTopY;
+        uniform float uCirrusBaseY;
+        uniform float uMaxCloudDist;
+        uniform vec2 uWindOffset;
+        uniform vec2 uWindShear;
+        uniform vec2 uCirrusOffset;
+        uniform float uEvolTime;
+        uniform float uCloudCover;
+        uniform float uDensityMult;
+        uniform float uTowerBias;
+        uniform float uAnvilSpread;
+        uniform float uCloudTypeRatio;
+        uniform float uCirrusAmount;
+        uniform float uDetailStrength;
+        uniform float uMaxSteps;
+        uniform float uLightSteps;
+        uniform vec3 uLightDir;
+        uniform vec3 uLightColor;
+        uniform float uLightIntensity;
+        uniform vec3 uAmbientSky;
+        uniform vec3 uAmbientGround;
+        uniform vec3 uHorizonColor;
+        uniform vec3 uCirrusColor;
+        uniform float uFogDensity;
+
+        varying vec2 vUv;
+
+        float remap(float v, float a0, float a1, float b0, float b1) {
+          return b0 + ((v - a0) / max(1e-5, a1 - a0)) * (b1 - b0);
+        }
+
+        float ign(vec2 p) {
+          return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+        }
+
+        float hg(float cosTheta, float g) {
+          float g2 = g * g;
+          return (1.0 - g2) / (4.0 * 3.14159265 * pow(max(0.05, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
+        }
+
+        float sampleCloudDensity(vec3 p, float distRatio, bool useDetail, out float outH) {
+          vec2 relXZ = p.xz - uCamPos.xz;
+          // Subtle spherical Earth-horizon curvature drop at multi-kilometer ranges
+          float curveY = p.y + dot(relXZ, relXZ) * (0.5 / 3200000.0);
+          float slabH = max(40.0, uCloudTopY - uCloudBaseY);
+          float h = (curveY - uCloudBaseY) / slabH;
+          outH = clamp(h, 0.0, 1.0);
+          if (h <= 0.0 || h >= 1.0) return 0.0;
+
+          vec2 weatherUv = (p.xz - uWindOffset) * 0.000062;
+          vec4 wMap = texture(uWeatherTex, weatherUv);
+          float localCov = mix(wMap.r * 0.85 + wMap.a * 0.15, wMap.r, 0.72);
+          float covThres = clamp(1.0 - uCloudCover * 1.12, 0.02, 0.96);
+          float weatherCov = smoothstep(covThres - 0.16, covThres + 0.34, localCov);
+          if (weatherCov <= 0.002) return 0.0;
+
+          float towerCap = mix(0.42, 1.0, clamp(wMap.g * uTowerBias + (1.0 - uTowerBias) * 0.62, 0.0, 1.0));
+          float cumulusProf = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(towerCap * 0.56, towerCap, h));
+          float deckProf = smoothstep(0.0, 0.18, h) * (1.0 - smoothstep(0.62, 0.98, h));
+          float heightGrad = mix(deckProf, cumulusProf, uCloudTypeRatio);
+          float anvilBand = smoothstep(0.56, 0.82, h) * (1.0 - smoothstep(0.84, 1.0, h));
+          heightGrad = max(heightGrad, anvilBand * uAnvilSpread * 0.72);
+          if (heightGrad <= 0.002) return 0.0;
+
+          // Altitude-dependent wind shear & continuous convective evolution
+          vec3 q = p;
+          q.xz -= uWindOffset + uWindShear * h;
+          vec3 macroUVW = q * 0.00024 + vec3(uEvolTime * 0.0055, uEvolTime * 0.0022, -uEvolTime * 0.0038);
+          vec4 shape = texture(uShapeTex, macroUVW);
+          float lowFreqFbm = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
+          float baseShape = clamp(remap(shape.r, -(1.0 - lowFreqFbm) * 0.76, 1.0, 0.0, 1.0), 0.0, 1.0);
+          baseShape = clamp(baseShape * heightGrad + anvilBand * uAnvilSpread * 0.12, 0.0, 1.0);
+
+          float shaped = clamp(remap(baseShape, 1.0 - weatherCov, 1.0, 0.0, 1.0), 0.0, 1.0);
+          if (shaped <= 0.002) return 0.0;
+
+          if (useDetail && uDetailStrength > 0.01 && distRatio < 0.88) {
+            vec3 detUVW = q * 0.00135 + vec3(uEvolTime * 0.015, uEvolTime * 0.010, uEvolTime * 0.012);
+            vec4 det = texture(uDetailTex, detUVW);
+            float detFbm = det.r * 0.625 + det.g * 0.25 + det.b * 0.125;
+            float detMod = mix(detFbm, 1.0 - detFbm, clamp(h * 2.1, 0.0, 1.0));
+            shaped = clamp(
+              remap(shaped, detMod * 0.28 * uDetailStrength * (1.0 - 0.65 * distRatio), 1.0, 0.0, 1.0),
+              0.0,
+              1.0
+            );
+          }
+
+          return shaped * uDensityMult * 0.046;
+        }
+
+        float marchLightOpticalDepth(vec3 p) {
+          vec3 lDir = normalize(uLightDir);
+          float slabH = max(120.0, uCloudTopY - uCloudBaseY);
+          float stepBase = clamp(slabH * 0.14, 38.0, 145.0);
+          float tau = 0.0;
+          int ls = int(uLightSteps + 0.5);
+          for (int i = 0; i < 6; i++) {
+            if (i >= ls) break;
+            float dist = stepBase * (0.45 + float(i) * float(i) * 0.36);
+            float dummyH;
+            float d = sampleCloudDensity(p + lDir * dist, 0.35, false, dummyH);
+            tau += d * stepBase * (0.55 + 0.38 * float(i));
+          }
+          return tau;
+        }
+
+        void main() {
+          vec2 ndc = vUv * 2.0 - 1.0;
+          vec3 rd = normalize(
+            uCamForward +
+            ndc.x * uTanHalfFov * uAspect * uCamRight +
+            ndc.y * uTanHalfFov * uCamUp
+          );
+
+          float rawDepth = texture(tSceneDepth, vUv).r;
+          bool hitTerrain = rawDepth < 0.999998;
+          float ndcZ = rawDepth * 2.0 - 1.0;
+          float viewZ = (2.0 * uCamNear * uCamFar) / max(1e-4, uCamFar + uCamNear - ndcZ * (uCamFar - uCamNear));
+          float sceneDist = hitTerrain ? viewZ / max(dot(rd, uCamForward), 1e-4) : uMaxCloudDist;
+          float maxTraceDist = min(sceneDist, uMaxCloudDist);
+
+          float slabBot = uCloudBaseY - 125.0;
+          float slabTop = uCloudTopY + 35.0;
+
+          float t0 = 0.0;
+          float t1 = -1.0;
+          if (abs(rd.y) < 1e-4) {
+            if (uCamPos.y >= slabBot && uCamPos.y <= slabTop) {
+              t0 = 0.0;
+              t1 = maxTraceDist;
+            }
+          } else {
+            float tA = (slabBot - uCamPos.y) / rd.y;
+            float tB = (slabTop - uCamPos.y) / rd.y;
+            t0 = max(0.0, min(tA, tB));
+            t1 = min(maxTraceDist, max(tA, tB));
+          }
+
+          vec3 accumCol = vec3(0.0);
+          float transmittance = 1.0;
+
+          if (t1 > t0 + 1.0 && uCloudCover > 0.005) {
+            float span = t1 - t0;
+            float stepBase = max(18.0, span / max(8.0, uMaxSteps));
+            float t = t0 + stepBase * ign(gl_FragCoord.xy);
+            float cosTheta = dot(rd, normalize(uLightDir));
+            float phase = mix(hg(cosTheta, 0.72), hg(cosTheta, -0.26), 0.34);
+
+            int emptyStreak = 0;
+            int maxIter = int(uMaxSteps + 0.5);
+            for (int i = 0; i < 72; i++) {
+              if (i >= maxIter || t >= t1 || transmittance < 0.015) break;
+
+              float stepScale = emptyStreak >= 2 ? 1.48 : 0.92;
+              float stepLen = min(stepBase * stepScale, t1 - t);
+              if (stepLen <= 0.25) break;
+
+              vec3 pos = uCamPos + rd * t;
+              float distRatio = clamp(t / uMaxCloudDist, 0.0, 1.0);
+              float hNorm;
+              float dens = sampleCloudDensity(pos, distRatio, true, hNorm);
+
+              // Smooth near-camera fly-through fade & soft mountain contact feathering
+              float nearFade = smoothstep(2.5, 42.0, t);
+              float rockFade = hitTerrain ? smoothstep(0.0, min(65.0, stepLen * 2.2), sceneDist - t) : 1.0;
+              dens *= nearFade * rockFade;
+
+              if (dens > 0.00012) {
+                emptyStreak = 0;
+                float tauLight = marchLightOpticalDepth(pos);
+                float beer = exp(-tauLight * 1.12) * 0.72 + exp(-tauLight * 0.26) * 0.28;
+                float tauStep = dens * stepLen;
+                float powder = 1.0 - 0.62 * exp(-tauStep * 2.4);
+
+                vec3 directScat = uLightColor * uLightIntensity * beer * mix(1.0, powder, 0.65) * phase * 2.45;
+                float ambHeight = mix(0.28, 1.0, hNorm);
+                vec3 ambScat = mix(uAmbientGround, uAmbientSky, ambHeight) * (0.65 + 0.35 * exp(-dens * 12.0));
+                vec3 sampleCol = directScat + ambScat;
+
+                float aerial = 1.0 - exp(-t * uFogDensity * 0.42);
+                sampleCol = mix(sampleCol, uHorizonColor, clamp(aerial * 0.85, 0.0, 0.92));
+
+                float stepT = exp(-tauStep);
+                accumCol += transmittance * sampleCol * (1.0 - stepT);
+                transmittance *= stepT;
+              } else {
+                emptyStreak++;
+              }
+
+              t += stepLen;
+            }
+          }
+
+          // High-altitude wind-sheared ice-crystal Cirrus deck (supports looking up OR down from high flight)
+          if (uCirrusAmount > 0.01 && transmittance > 0.02 && abs(rd.y) > 0.015) {
+            float tCir = (uCirrusBaseY - uCamPos.y) / rd.y;
+            float maxCirDist = hitTerrain ? min(sceneDist, 38500.0) : 38500.0;
+            if (tCir > 8.0 && tCir < maxCirDist) {
+              vec3 cPos = uCamPos + rd * tCir;
+              vec2 cUv1 = (cPos.xz - uCirrusOffset) * 0.000036;
+              vec2 cUv2 = (cPos.xz - uCirrusOffset * 1.18) * vec2(0.000085, 0.00014);
+              float s1 = texture(uWeatherTex, cUv1).b;
+              float s2 = texture(uWeatherTex, cUv2 + vec2(s1 * 0.14, 0.0)).b;
+              float cirrusDens = clamp((s1 * 0.66 + s2 * 0.34 - 0.18) / 0.72, 0.0, 1.0);
+              float horFade = smoothstep(0.015, 0.11, abs(rd.y));
+              float nearCirFade = smoothstep(10.0, 120.0, tCir);
+              float rockCirFade = hitTerrain ? smoothstep(0.0, 140.0, sceneDist - tCir) : 1.0;
+              float cAlpha = clamp(cirrusDens * uCirrusAmount * horFade * nearCirFade * rockCirFade * 0.72, 0.0, 0.82);
+
+              if (cAlpha > 0.004) {
+                float cCos = max(dot(rd, normalize(uLightDir)), 0.0);
+                float iceHalo = 0.62 + 1.55 * pow(cCos, 5.5);
+                vec3 cRad = uCirrusColor * (0.42 + 0.58 * uLightIntensity) * iceHalo;
+                float aerialCir = 1.0 - exp(-tCir * uFogDensity * 0.32);
+                cRad = mix(cRad, uHorizonColor, clamp(aerialCir * 0.78, 0.0, 0.88));
+                accumCol += transmittance * cRad * cAlpha;
+                transmittance *= (1.0 - cAlpha);
+              }
+            }
+          }
+
+          fragColor = vec4(accumCol, clamp(transmittance, 0.0, 1.0));
+        }
+      `,
+    });
+  }
+
+  private createCloudCompositeMaterial(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      uniforms: this.compositeUniforms,
+      depthTest: false,
+      depthWrite: false,
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D tSceneColor;
+        uniform sampler2D tSceneDepth;
+        uniform sampler2D tCloudTex;
+        uniform vec2 uFullRes;
+        uniform vec2 uCloudRes;
+        uniform float uCamNear;
+        uniform float uCamFar;
+        uniform vec2 uSunScreenPos;
+        uniform float uSunRayVis;
+        uniform float uGodRayStrength;
+        uniform vec3 uGodRayColor;
+        varying vec2 vUv;
+
+        float linearizeDepth(float rawD) {
+          float ndcZ = rawD * 2.0 - 1.0;
+          return (2.0 * uCamNear * uCamFar) / max(1e-4, uCamFar + uCamNear - ndcZ * (uCamFar - uCamNear));
+        }
+
+        float compHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        void main() {
+          vec4 sceneCol = texture2D(tSceneColor, vUv);
+          float centerD = texture2D(tSceneDepth, vUv).r;
+          float centerZ = linearizeDepth(centerD);
+
+          // Depth-aware bilateral upsample keeps mountain ridges crisp against clouds
+          vec2 texel = 1.0 / max(vec2(1.0), uCloudRes);
+          vec4 cloudSum = texture2D(tCloudTex, vUv) * 0.4;
+          float wSum = 0.4;
+
+          vec2 offs[4];
+          offs[0] = vec2(-texel.x, 0.0);
+          offs[1] = vec2(texel.x, 0.0);
+          offs[2] = vec2(0.0, -texel.y);
+          offs[3] = vec2(0.0, texel.y);
+
+          for (int i = 0; i < 4; i++) {
+            vec2 sUv = clamp(vUv + offs[i], vec2(0.001), vec2(0.999));
+            float sZ = linearizeDepth(texture2D(tSceneDepth, sUv).r);
+            float relDiff = abs(sZ - centerZ) / max(2.0, centerZ);
+            float w = 0.15 * exp(-relDiff * 18.0);
+            cloudSum += texture2D(tCloudTex, sUv) * w;
+            wSum += w;
+          }
+          vec4 cloudSample = cloudSum / max(1e-4, wSum);
+          vec3 cloudRadiance = cloudSample.rgb;
+          float cloudT = clamp(cloudSample.a, 0.0, 1.0);
+
+          // Screen-space crepuscular sunbeams / god rays through cloud gaps & mountain ridges
+          vec3 shaftsCol = vec3(0.0);
+          if (uGodRayStrength > 0.005 && uSunRayVis > 0.005) {
+            vec2 toSun = uSunScreenPos - vUv;
+            float distSun = length(toSun);
+            float radialFalloff = smoothstep(1.35, 0.02, distSun);
+            if (radialFalloff > 0.005) {
+              vec2 stepUv = toSun * (0.68 / 10.0);
+              vec2 rayUv = vUv;
+              float decay = 1.0;
+              float shaftAcc = 0.0;
+              for (int i = 0; i < 10; i++) {
+                rayUv += stepUv;
+                if (rayUv.x < 0.0 || rayUv.x > 1.0 || rayUv.y < 0.0 || rayUv.y > 1.0) break;
+                float rDepth = texture2D(tSceneDepth, rayUv).r;
+                float rZ = linearizeDepth(rDepth);
+                float skyMask = rDepth >= 0.999998 ? 1.0 : smoothstep(14000.0, 28000.0, rZ);
+                float cTrans = texture2D(tCloudTex, rayUv).a;
+                shaftAcc += cTrans * skyMask * decay;
+                decay *= 0.88;
+              }
+              shaftsCol = uGodRayColor * (shaftAcc * 0.042) * radialFalloff * uGodRayStrength * uSunRayVis;
+            }
+          }
+
+          vec3 hdr = sceneCol.rgb * cloudT + cloudRadiance + shaftsCol;
+          gl_FragColor = vec4(hdr, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+
+          // Final 8-bit triangular dither eliminates contour banding in deep night skies & gradients
+          float d1 = compHash(gl_FragCoord.xy);
+          float d2 = compHash(gl_FragCoord.xy + vec2(17.0, 31.0));
+          gl_FragColor.rgb += (d1 + d2 - 1.0) * (1.15 / 255.0);
+        }
+      `,
+    });
   }
 
   private updateSunShadowFrustum(): void {
@@ -1602,12 +2756,16 @@ export class TerrainEngine {
 
   private terrainMaterial(map: THREE.Texture): THREE.MeshLambertMaterial {
     const m = new THREE.MeshLambertMaterial({ map, side: THREE.FrontSide });
-    m.customProgramCacheKey = () => 'terrain-shader-v2';
+    m.customProgramCacheKey = () => 'terrain-shader-v5';
     m.onBeforeCompile = (sh) => {
       sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
       sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
       sh.uniforms.uSunDir = this.terrainUniforms.uSunDir;
-      sh.uniforms.uSunGlow = this.terrainUniforms.uSunGlow;
+      sh.uniforms.uCloudWeatherTex = this.terrainUniforms.uCloudWeatherTex;
+      sh.uniforms.uCloudWindOffset = this.terrainUniforms.uCloudWindOffset;
+      sh.uniforms.uCloudCover = this.terrainUniforms.uCloudCover;
+      sh.uniforms.uCloudShadowStrength = this.terrainUniforms.uCloudShadowStrength;
+      sh.uniforms.uCloudBaseY = this.terrainUniforms.uCloudBaseY;
 
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vWP; varying vec3 vWNorm;')
@@ -1624,7 +2782,11 @@ export class TerrainEngine {
           uniform sampler2D noiseTex;
           uniform float uShaderQuality;
           uniform vec3 uSunDir;
-          uniform vec3 uSunGlow;`
+          uniform sampler2D uCloudWeatherTex;
+          uniform vec2 uCloudWindOffset;
+          uniform float uCloudCover;
+          uniform float uCloudShadowStrength;
+          uniform float uCloudBaseY;`
         )
         .replace(
           '#include <map_fragment>',
@@ -1673,15 +2835,81 @@ export class TerrainEngine {
           }`
         )
         .replace(
+          '#include <lights_fragment_end>',
+          `#include <lights_fragment_end>
+          if (uCloudShadowStrength > 0.005 && uSunDir.y > 0.02) {
+            float elevBelowCloud = max(0.0, uCloudBaseY - vWP.y);
+            vec2 cloudProjXZ = vWP.xz + uSunDir.xz * (elevBelowCloud / max(0.16, uSunDir.y));
+            vec2 cUv = (cloudProjXZ - uCloudWindOffset) * 0.000062;
+            float wCov = texture2D(uCloudWeatherTex, cUv).r;
+            float covThres = clamp(1.0 - uCloudCover * 1.12, 0.02, 0.96);
+            float covMask = smoothstep(covThres - 0.12, covThres + 0.28, wCov);
+            float aboveFade = smoothstep(uCloudBaseY + 140.0, uCloudBaseY - 90.0, vWP.y);
+            float cShadow = 1.0 - covMask * uCloudShadowStrength * aboveFade;
+            reflectedLight.directDiffuse *= cShadow;
+          }`
+        );
+    };
+    return m;
+  }
+
+  private waterMaterial(): THREE.MeshLambertMaterial {
+    const m = new THREE.MeshLambertMaterial({
+      vertexColors: true,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
+    });
+    m.customProgramCacheKey = () => 'osm-water-shader-v1';
+    m.onBeforeCompile = (sh) => {
+      sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
+      sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
+      sh.uniforms.uSunDir = this.terrainUniforms.uSunDir;
+      sh.uniforms.uSunGlow = this.terrainUniforms.uSunGlow;
+      sh.uniforms.uSunDirectVis = this.terrainUniforms.uSunDirectVis;
+      sh.uniforms.uMoonDir = this.terrainUniforms.uMoonDir;
+      sh.uniforms.uMoonLightColor = this.terrainUniforms.uMoonLightColor;
+      sh.uniforms.uMoonLightFactor = this.terrainUniforms.uMoonLightFactor;
+      sh.uniforms.uTime = this.foliageUniforms.uTime;
+
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vWaterWP;')
+        .replace(
+          '#include <begin_vertex>',
+          '#include <begin_vertex>\nvWaterWP=(modelMatrix*vec4(position,1.0)).xyz;'
+        );
+      sh.fragmentShader = sh.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          varying vec3 vWaterWP;
+          uniform sampler2D noiseTex;
+          uniform float uShaderQuality;
+          uniform vec3 uSunDir;
+          uniform vec3 uSunGlow;
+          uniform float uSunDirectVis;
+          uniform vec3 uMoonDir;
+          uniform vec3 uMoonLightColor;
+          uniform float uMoonLightFactor;
+          uniform float uTime;`
+        )
+        .replace(
           '#include <opaque_fragment>',
-          `if (uShaderQuality > 1.5 && uSunDir.y > -0.02) {
-            vec3 viewToFrag = normalize(vWP - cameraPosition);
-            float lumWater = dot(diffuseColor.rgb, vec3(0.3, 0.59, 0.11));
-            float flatWaterLike = smoothstep(0.985, 0.999, vWNorm.y) * (1.0 - smoothstep(0.10, 0.24, lumWater)) * (1.0 - smoothstep(0.01, 0.04, diffuseColor.g - max(diffuseColor.r, diffuseColor.b)));
-            if (flatWaterLike > 0.05) {
-              vec3 refl = reflect(viewToFrag, vec3(0.0, 1.0, 0.0));
-              float spec = pow(max(dot(refl, normalize(uSunDir)), 0.0), 42.0);
-              outgoingLight += uSunGlow * spec * flatWaterLike * 0.45 * smoothstep(-0.02, 0.15, uSunDir.y);
+          `if (uShaderQuality > 0.5) {
+            vec3 viewToFrag = normalize(vWaterWP - cameraPosition);
+            float r1 = texture2D(noiseTex, vWaterWP.xz * 0.045 + vec2(uTime * 0.015, uTime * 0.008)).r - 0.5;
+            float r2 = texture2D(noiseTex, vWaterWP.xz * 0.11 - vec2(uTime * 0.012, -uTime * 0.016)).r - 0.5;
+            vec3 waterN = normalize(vec3(r1 * 0.12, 1.0, r2 * 0.12));
+            vec3 refl = reflect(viewToFrag, waterN);
+            float fresnel = mix(0.18, 0.95, pow(1.0 - clamp(-viewToFrag.y, 0.0, 1.0), 3.2));
+            if (uSunDir.y > -0.02 && uSunDirectVis > 0.01) {
+              float spec = pow(max(dot(refl, normalize(uSunDir)), 0.0), 64.0);
+              outgoingLight += uSunGlow * spec * fresnel * 0.75 * uSunDirectVis * smoothstep(-0.02, 0.15, uSunDir.y);
+            }
+            if (uMoonLightFactor > 0.01 && uMoonDir.y > -0.01) {
+              float moonSpec = pow(max(dot(refl, normalize(uMoonDir)), 0.0), 72.0);
+              outgoingLight += uMoonLightColor * moonSpec * fresnel * uMoonLightFactor * 0.85;
             }
           }
           #include <opaque_fragment>`
@@ -2349,6 +3577,7 @@ export class TerrainEngine {
     c.dead = true;
     this.killObj(c.mesh);
     this.killObj(c.roads);
+    this.killObj(c.water);
     this.killObj(c.bld);
     this.chunks.delete(`${c.x},${c.y}`);
   }
@@ -2434,6 +3663,7 @@ export class TerrainEngine {
 
     // Re-stitch already-meshed neighbors whenever new DEM data arrives or LOD changes so borders & T-junctions stay watertight
     if (newlyElevated || prevLod !== lod) {
+      if (newlyElevated) this.updateTerrainBoundsFromChunks();
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
           if (dx === 0 && dy === 0) continue;
@@ -2453,8 +3683,9 @@ export class TerrainEngine {
       }
     } else {
       this.killObj(c.roads);
+      this.killObj(c.water);
       this.killObj(c.bld);
-      c.roads = c.bld = null;
+      c.roads = c.water = c.bld = null;
       c.osm = 0;
     }
   }
@@ -2579,6 +3810,8 @@ export class TerrainEngine {
     const origin = { tx0: this.tx0, ty0: this.ty0, cs: this.cs };
     const rp: number[] = [];
     const rc: number[] = [];
+    const wp: number[] = [];
+    const wc: number[] = [];
     const bp: number[] = [];
     const bcol: number[] = [];
     let waterMasked = false;
@@ -2596,7 +3829,14 @@ export class TerrainEngine {
       }
     };
 
-    const ribbon = (pts: Array<[number, number]>, w: number, lift: number, cl: THREE.Color) => {
+    const ribbon = (
+      pts: Array<[number, number]>,
+      w: number,
+      lift: number,
+      cl: THREE.Color,
+      outPos: number[],
+      outCol: number[]
+    ) => {
       excludePoly(pts, w + 4);
       const P: Array<[number, number]> = [];
       for (let i = 0; i < pts.length - 1; i++) {
@@ -2620,8 +3860,8 @@ export class TerrainEngine {
         ] as [[number, number], [number, number]];
       });
       const v = ([x, z]: [number, number]) => {
-        rp.push(x, hA(x, z) + lift, z);
-        rc.push(cl.r, cl.g, cl.b);
+        outPos.push(x, hA(x, z) + lift, z);
+        outCol.push(cl.r, cl.g, cl.b);
       };
       for (let i = 0; i < E.length - 1; i++) {
         const [a, b] = E[i];
@@ -2658,13 +3898,13 @@ export class TerrainEngine {
         const hs = poly.map(([x, z]) => hA(x, z));
         const lo = Math.min(...hs) - 1;
         const top = Math.max(...hs) + (parseFloat(t['building:levels']) * 3 || parseFloat(t.height) || 6);
-        const wc = new THREE.Color().setHSL(0.08 + (el.id % 7) * 0.01, 0.15, 0.6 + (el.id % 5) * 0.05);
+        const wcol = new THREE.Color().setHSL(0.08 + (el.id % 7) * 0.01, 0.15, 0.6 + (el.id % 5) * 0.05);
         const rf = new THREE.Color(0x7a3b2e);
         for (let i = 0; i < poly.length; i++) {
           const [ax, az] = poly[i];
           const [bx, bz] = poly[(i + 1) % poly.length];
-          tri([ax, lo, az], [bx, lo, bz], [ax, top, az], wc);
-          tri([bx, lo, bz], [bx, top, bz], [ax, top, az], wc);
+          tri([ax, lo, az], [bx, lo, bz], [ax, top, az], wcol);
+          tri([bx, lo, bz], [bx, top, bz], [ax, top, az], wcol);
         }
         const shapePts = poly.map(([x, z]) => new THREE.Vector2(x, z));
         const triangles = THREE.ShapeUtils.triangulateShape(shapePts, []);
@@ -2677,27 +3917,28 @@ export class TerrainEngine {
           );
         }
       } else if (t.highway && ROAD_WIDTHS[t.highway]) {
-        ribbon(pts, ROAD_WIDTHS[t.highway], 0.6, new THREE.Color(t.highway === 'track' ? 0x6b5a45 : 0x33353a));
+        ribbon(pts, ROAD_WIDTHS[t.highway], 0.6, new THREE.Color(t.highway === 'track' ? 0x6b5a45 : 0x33353a), rp, rc);
       } else if (t.waterway && WATER_WIDTHS[t.waterway]) {
-        ribbon(pts, WATER_WIDTHS[t.waterway], 0.4, new THREE.Color(0x3a6ea5));
+        ribbon(pts, WATER_WIDTHS[t.waterway], 0.4, new THREE.Color(0x3a6ea5), wp, wc);
         waterMasked = true;
       }
     }
 
-    const mk = (p: number[], cl: number[], castShadow: boolean) => {
+    const mk = (p: number[], cl: number[], castShadow: boolean, mat?: THREE.Material) => {
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
       g.setAttribute('color', new THREE.Float32BufferAttribute(cl, 3));
       g.computeVertexNormals();
       const m = new THREE.Mesh(
         g,
-        new THREE.MeshLambertMaterial({
-          vertexColors: true,
-          side: THREE.DoubleSide,
-          polygonOffset: true,
-          polygonOffsetFactor: -4,
-          polygonOffsetUnits: -4,
-        })
+        mat ??
+          new THREE.MeshLambertMaterial({
+            vertexColors: true,
+            side: THREE.DoubleSide,
+            polygonOffset: true,
+            polygonOffsetFactor: -4,
+            polygonOffsetUnits: -4,
+          })
       );
       m.castShadow = castShadow;
       m.receiveShadow = true;
@@ -2706,6 +3947,7 @@ export class TerrainEngine {
     };
 
     if (rp.length) c.roads = mk(rp, rc, false);
+    if (wp.length) c.water = mk(wp, wc, false, this.waterMaterial());
     if (bp.length) c.bld = mk(bp, bcol, true);
     if (rp.length || bp.length || c.carved || waterMasked) {
       this.invalidatePatchesForChunk(c);
@@ -2722,6 +3964,7 @@ export class TerrainEngine {
     for (const c of [...this.chunks.values()]) this.disposeChunk(c);
     this.queue.length = 0;
     this.osmQ.length = 0;
+    this.hasTerrainBounds = false;
     this.clearVegetationPatches();
     this.centerLat = lat;
     this.centerLon = lon;
@@ -2747,6 +3990,7 @@ export class TerrainEngine {
     if (g !== this.gen || this.disposed) return;
 
     this.prepChunk(c0);
+    this.updateTerrainBoundsFromChunks();
     const sx = (fx - this.tx0) * this.cs;
     const sz = (fy - this.ty0) * this.cs;
     const startH = this.heightAt(sx, sz, c0) ?? 100;
@@ -2765,6 +4009,7 @@ export class TerrainEngine {
       this.player.yaw = Math.atan2(-gx, -gz);
     }
     this.player.pitch = -0.08;
+    this.applyAtmosphere();
 
     this.ready = true;
     this.lastPK = '';
@@ -2815,6 +4060,15 @@ export class TerrainEngine {
 
     this.foliageUniforms.uTime.value = now * 0.001;
     this.starUniforms.uTime.value = now * 0.001;
+
+    // Continuous cloud wind advection, upper-troposphere cirrus jet drift & living noise evolution
+    const windVec = computeCloudWindVector(this.cloudWindSpeedMps, this.cloudWindDirDeg);
+    this.cloudWindOffset.x = (this.cloudWindOffset.x + windVec.vx * dt) % 32768;
+    this.cloudWindOffset.y = (this.cloudWindOffset.y + windVec.vz * dt) % 32768;
+    this.cloudCirrusOffset.x = (this.cloudCirrusOffset.x + windVec.cirrusVx * dt) % 32768;
+    this.cloudCirrusOffset.y = (this.cloudCirrusOffset.y + windVec.cirrusVz * dt) % 32768;
+    this.cloudEvolTime += dt * this.cloudEvolutionSpeed;
+    this.cloudUniforms.uEvolTime.value = this.cloudEvolTime;
 
     if (this.clockMode === 'realtime') {
       this.dateMs = Date.now();
@@ -2881,6 +4135,16 @@ export class TerrainEngine {
         this.updateSunShadowFrustum();
       }
 
+      // Refresh local terrain skyline occlusion & elevation airmass when player moves noticeably
+      const movedHor = Math.hypot(
+        this.player.pos.x - this.lastHorizonEvalPos[0],
+        this.player.pos.y - this.lastHorizonEvalPos[1],
+        this.player.pos.z - this.lastHorizonEvalPos[2]
+      );
+      if (movedHor > 25 && now - this.lastHorizonEvalMs > 400 && this.clockMode !== 'realtime' && this.timeSpeed === 0) {
+        this.applyAtmosphere();
+      }
+
       if (this.particleSystem) {
         const positions = this.particleSystem.geometry.attributes.position.array as Float32Array;
         const fallSpeed = this.weather === 'snow' ? 12 : 55;
@@ -2899,8 +4163,43 @@ export class TerrainEngine {
       }
     }
 
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     this.scheduleNextTick();
+  }
+
+  private renderFrame(): void {
+    this.camera.updateMatrixWorld();
+    const e = this.camera.matrixWorld.elements;
+    this.cloudUniforms.uCamRight.value.set(e[0], e[1], e[2]).normalize();
+    this.cloudUniforms.uCamUp.value.set(e[4], e[5], e[6]).normalize();
+    this.cloudUniforms.uCamForward.value.set(-e[8], -e[9], -e[10]).normalize();
+    this.cloudUniforms.uCamPos.value.copy(this.camera.position);
+
+    const sunForwardDot = this.skyUniforms.uSunDir.value.dot(this.cloudUniforms.uCamForward.value);
+    if (sunForwardDot > 0.04) {
+      this._sunProj.copy(this.camera.position).addScaledVector(this.skyUniforms.uSunDir.value, 28000);
+      this._sunProj.project(this.camera);
+      this.compositeUniforms.uSunScreenPos.value.set(
+        this._sunProj.x * 0.5 + 0.5,
+        this._sunProj.y * 0.5 + 0.5
+      );
+      this.compositeUniforms.uSunRayVis.value = clamp((sunForwardDot - 0.04) / 0.32, 0, 1);
+    } else {
+      this.compositeUniforms.uSunRayVis.value = 0;
+    }
+
+    const prevTarget = this.renderer.getRenderTarget();
+    this.renderer.setRenderTarget(this.sceneRT);
+    this.renderer.clear();
+    this.renderer.render(this.scene, this.camera);
+
+    this.renderer.setRenderTarget(this.cloudRT);
+    this.renderer.clear();
+    this.renderer.render(this.cloudScene, this.postCamera);
+
+    this.renderer.setRenderTarget(prevTarget);
+    this.renderer.clear();
+    this.renderer.render(this.compositeScene, this.postCamera);
   }
 
   private emitHud(force: boolean): void {
@@ -2925,7 +4224,17 @@ export class TerrainEngine {
       moonPhaseName: this.atmState.moonPhaseName,
       moonIllumination: this.atmState.moonIllumination,
       moonAltitudeDeg: this.atmState.moonElevationDeg,
+      moonAzimuthDeg: this.atmState.moonAzimuthDeg,
+      moonParallacticAngleDeg: this.atmState.moonParallacticAngleDeg,
+      moonAngularDiamDeg: this.atmState.moonAngularDiamDeg,
+      horizonDipDeg: this.atmState.horizonDipDeg,
       lstHours: this.atmState.lstHours,
+      visiblePlanets: this.atmState.planets
+        .filter((p) => p.visible && p.altitudeDeg > 0)
+        .map((p) => p.id),
+      cloudBaseM: Math.round(this.cloudBaseY),
+      cloudTopM: Math.round(this.cloudTopY),
+      cloudCirrusM: Math.round(this.cloudCirrusY),
       status: this.statusText,
       ready: this.ready,
       pointerLocked: this.pointerLocked,
@@ -2946,12 +4255,23 @@ export class TerrainEngine {
     }
     this.vegTextures.forEach((t) => t.dispose());
     this.noiseTex.dispose();
+    this.cloudShapeTex.dispose();
+    this.cloudDetailTex.dispose();
+    this.cloudWeatherTex.dispose();
+    this.sceneRT.depthTexture?.dispose();
+    this.sceneRT.dispose();
+    this.cloudRT.dispose();
+    this.postQuadGeo.dispose();
+    this.cloudMaterial.dispose();
+    this.compositeMaterial.dispose();
     this.skyMesh.geometry.dispose();
     (this.skyMesh.material as THREE.ShaderMaterial).dispose();
     this.moonMesh.geometry.dispose();
     (this.moonMesh.material as THREE.ShaderMaterial).dispose();
     this.starPoints.geometry.dispose();
     (this.starPoints.material as THREE.ShaderMaterial).dispose();
+    this.planetPoints.geometry.dispose();
+    (this.planetPoints.material as THREE.ShaderMaterial).dispose();
     this.constellationLines.geometry.dispose();
     (this.constellationLines.material as THREE.ShaderMaterial).dispose();
     for (const s of this.constellationSprites) {

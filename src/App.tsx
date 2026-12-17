@@ -6,9 +6,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { ControlsOverlay } from './components/ControlsOverlay';
 import {
+  CLOUD_REGIME_PRESETS,
   formatIsoDateUtc,
   QUALITY_PRESETS,
   TIME_PRESET_HOURS,
+  type CloudQualityId,
+  type CloudRegimeId,
   type SkyClockMode,
 } from './terrain/atmosphere';
 import {
@@ -36,7 +39,15 @@ const INITIAL_HUD: HudSnapshot = {
   moonPhaseName: 'First Quarter',
   moonIllumination: 0.5,
   moonAltitudeDeg: 0,
+  moonAzimuthDeg: 0,
+  moonParallacticAngleDeg: 0,
+  moonAngularDiamDeg: 0.518,
+  horizonDipDeg: 0,
   lstHours: 0,
+  visiblePlanets: [],
+  cloudBaseM: 1400,
+  cloudTopM: 2600,
+  cloudCirrusM: 4200,
   status: 'Initializing terrain...',
   ready: false,
   pointerLocked: false,
@@ -61,7 +72,17 @@ export default function App() {
   const [clockMode, setClockMode] = useState<SkyClockMode>('custom');
   const [timeSpeed, setTimeSpeed] = useState(0);
   const [constellationsEnabled, setConstellationsEnabled] = useState(false);
+  const [milkyWayIntensity, setMilkyWayIntensity] = useState(1.0);
+  const [moonClarityAid, setMoonClarityAid] = useState(false);
   const [weather, setWeather] = useState<WeatherType>('clear');
+  const [cloudRegime, setCloudRegime] = useState<CloudRegimeId>('cumulus');
+  const [cloudCoverage, setCloudCoverage] = useState(CLOUD_REGIME_PRESETS.cumulus.defaultCoverage);
+  const [cloudAltitudeOffsetM, setCloudAltitudeOffsetM] = useState(0);
+  const [cloudWindSpeedMps, setCloudWindSpeedMps] = useState(11);
+  const [cloudWindDirDeg, setCloudWindDirDeg] = useState(255);
+  const [cloudEvolutionSpeed, setCloudEvolutionSpeed] = useState(1.0);
+  const [cloudGodRays, setCloudGodRays] = useState(true);
+  const [cloudQuality, setCloudQuality] = useState<CloudQualityId>('balanced');
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [showHelp, setShowHelp] = useState(() => {
     const params = new URLSearchParams(window.location.search);
@@ -90,7 +111,17 @@ export default function App() {
         clockMode: 'custom',
         timeSpeed: 0,
         constellationsEnabled: false,
+        milkyWayIntensity: 1.0,
+        moonClarityAid: false,
         weather: 'clear',
+        cloudRegime: 'cumulus',
+        cloudCoverage: CLOUD_REGIME_PRESETS.cumulus.defaultCoverage,
+        cloudAltitudeOffsetM: 0,
+        cloudWindSpeedMps: 11,
+        cloudWindDirDeg: 255,
+        cloudEvolutionSpeed: 1.0,
+        cloudGodRays: true,
+        cloudQuality: 'balanced',
         audioEnabled: false,
       },
       (snapshot) => {
@@ -111,6 +142,9 @@ export default function App() {
     if (!ok) {
       setCoordError('Could not parse coordinates. Use decimal (e.g. 46.65, 25.03), DMS, or a Google Maps URL.');
     } else {
+      if (overrideCoords) {
+        setCoordInput(overrideCoords);
+      }
       setCoordError(null);
     }
   };
@@ -157,7 +191,17 @@ export default function App() {
         clockMode={clockMode}
         timeSpeed={timeSpeed}
         constellationsEnabled={constellationsEnabled}
+        milkyWayIntensity={milkyWayIntensity}
+        moonClarityAid={moonClarityAid}
         weather={weather}
+        cloudRegime={cloudRegime}
+        cloudCoverage={cloudCoverage}
+        cloudAltitudeOffsetM={cloudAltitudeOffsetM}
+        cloudWindSpeedMps={cloudWindSpeedMps}
+        cloudWindDirDeg={cloudWindDirDeg}
+        cloudEvolutionSpeed={cloudEvolutionSpeed}
+        cloudGodRays={cloudGodRays}
+        cloudQuality={cloudQuality}
         audioEnabled={audioEnabled}
         showHelp={showHelp}
         onCoordInputChange={(val) => {
@@ -233,9 +277,50 @@ export default function App() {
           setConstellationsEnabled(enabled);
           engineRef.current?.setConstellationsEnabled(enabled);
         }}
+        onMilkyWayIntensityChange={(val) => {
+          setMilkyWayIntensity(val);
+          engineRef.current?.setMilkyWayIntensity(val);
+        }}
+        onMoonClarityAidToggle={(enabled) => {
+          setMoonClarityAid(enabled);
+          engineRef.current?.setMoonClarityAid(enabled);
+        }}
         onWeatherChange={(val) => {
           setWeather(val);
           engineRef.current?.setWeather(val);
+        }}
+        onCloudRegimeChange={(regime) => {
+          setCloudRegime(regime);
+          setCloudCoverage(CLOUD_REGIME_PRESETS[regime].defaultCoverage);
+          engineRef.current?.setCloudRegime(regime);
+        }}
+        onCloudCoverageChange={(val) => {
+          setCloudCoverage(val);
+          engineRef.current?.setCloudCoverage(val);
+        }}
+        onCloudAltitudeOffsetChange={(offset) => {
+          setCloudAltitudeOffsetM(offset);
+          engineRef.current?.setCloudAltitudeOffset(offset);
+        }}
+        onCloudWindSpeedChange={(mps) => {
+          setCloudWindSpeedMps(mps);
+          engineRef.current?.setCloudWindSpeed(mps);
+        }}
+        onCloudWindDirChange={(deg) => {
+          setCloudWindDirDeg(deg);
+          engineRef.current?.setCloudWindDir(deg);
+        }}
+        onCloudEvolutionSpeedChange={(spd) => {
+          setCloudEvolutionSpeed(spd);
+          engineRef.current?.setCloudEvolutionSpeed(spd);
+        }}
+        onCloudGodRaysToggle={(enabled) => {
+          setCloudGodRays(enabled);
+          engineRef.current?.setCloudGodRaysEnabled(enabled);
+        }}
+        onCloudQualityChange={(quality) => {
+          setCloudQuality(quality);
+          engineRef.current?.setCloudQuality(quality);
         }}
         onAudioToggle={() => {
           const next = !audioEnabled;

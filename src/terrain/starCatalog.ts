@@ -524,7 +524,7 @@ const _galToEqjRot = Astronomy.Rotation_GAL_EQJ().rot;
  */
 export function buildStarCatalogBuffers(
   domeRadius = 26500,
-  faintFieldCount = 2400
+  faintFieldCount = 7500
 ): StarCatalogBuffers {
   const totalStars = NAMED_BRIGHT_STARS.length + faintFieldCount;
   const positions = new Float32Array(totalStars * 3);
@@ -552,18 +552,19 @@ export function buildStarCatalogBuffers(
     seeds[i] = hash2(i * 19 + 3, i * 43 + 17) * Math.PI * 2;
   }
 
-  // 2. Galactic-weighted faint background starfield (V = 4.0 .. 6.2) transformed via IAU GAL->EQJ matrix
+  // 2. Galactic-weighted faint background starfield (V = 2.9 .. 6.4) transformed via IAU GAL->EQJ matrix
   for (let k = 0; k < faintFieldCount; k++) {
     const idx = NAMED_BRIGHT_STARS.length + k;
     const u1 = hash2(k * 31 + 7, 101);
     const u2 = hash2(k * 47 + 13, 211);
     const u3 = hash2(k * 67 + 29, 307);
     const u4 = hash2(k * 83 + 41, 409);
+    const u5 = hash2(k * 97 + 53, 509);
 
-    // 55% concentrated toward galactic band |b| < 25 deg, 45% isotropic sky background
+    // 58% concentrated toward galactic band |b| < 24 deg, 42% isotropic sky background
     let sinB: number;
-    if (u1 < 0.55) {
-      const bDeg = (u2 - 0.5) * 44 * (0.45 + 0.55 * u3);
+    if (u1 < 0.58) {
+      const bDeg = (u2 - 0.5) * 42 * (0.38 + 0.62 * u3);
       sinB = Math.sin((bDeg * Math.PI) / 180);
     } else {
       sinB = u2 * 2 - 1;
@@ -582,14 +583,15 @@ export function buildStarCatalogBuffers(
     positions[idx * 3 + 1] = ey * domeRadius;
     positions[idx * 3 + 2] = ez * domeRadius;
 
-    // Realistic distribution of A/F/G/K faint field stars
-    const bv = -0.15 + u4 * 1.65;
+    // Realistic distribution of O/B/A/F/G/K faint field stars
+    const bv = -0.22 + u4 * 1.68;
     const [r, g, b] = bvToLinearRgb(bv);
     colors[idx * 3] = r;
     colors[idx * 3 + 1] = g;
     colors[idx * 3 + 2] = b;
 
-    mags[idx] = 3.9 + Math.pow(u4, 0.72) * 2.35;
+    // Power-law luminosity function: realistic mix of crisp mag 3-4.5 stars and dense 4.8-6.4 stars
+    mags[idx] = 2.95 + Math.pow(u5, 0.56) * 3.45;
     seeds[idx] = u1 * Math.PI * 2;
   }
 

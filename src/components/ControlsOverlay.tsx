@@ -1,13 +1,18 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Calendar,
   Camera,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clock,
+  Cloud,
   Compass,
+  Eye,
   Feather,
   Footprints,
+  Globe,
   HelpCircle,
   MapPin,
   Moon,
@@ -18,10 +23,18 @@ import {
   Trees,
   Volume2,
   VolumeX,
+  Wind,
   X,
 } from 'lucide-react';
-import { formatSolarTime, QUALITY_PRESETS } from '../terrain/atmosphere';
+import {
+  CLOUD_QUALITY_PRESETS,
+  CLOUD_REGIME_PRESETS,
+  formatSolarTime,
+  QUALITY_PRESETS,
+} from '../terrain/atmosphere';
 import type {
+  CloudQualityId,
+  CloudRegimeId,
   HudSnapshot,
   QualityPresetId,
   SkyClockMode,
@@ -36,7 +49,10 @@ export interface LocationPreset {
 }
 
 export const LOCATION_PRESETS: LocationPreset[] = [
-  { name: 'Transylvanian Carpathians', region: 'Romania', coords: '46.6535098, 25.0293113' },
+  { name: 'Transylvanian Carpathians', region: 'Romania (Mid-North)', coords: '46.6535098, 25.0293113' },
+  { name: 'Svalbard Arctic Fjords', region: 'Norway (Polar 78°N)', coords: '78.2232, 15.6267' },
+  { name: 'Mount Kenya Massif', region: 'Kenya (Equatorial 0°)', coords: '-0.1521, 37.3084' },
+  { name: 'Aoraki / Mount Cook', region: 'New Zealand (44°S)', coords: '-43.5950, 170.1418' },
   { name: 'Matterhorn Ridge', region: 'Swiss Alps', coords: '45.9763, 7.6586' },
   { name: 'Yosemite Valley', region: 'California, USA', coords: '37.7425, -119.5890' },
   { name: 'Grand Canyon Rim', region: 'Arizona, USA', coords: '36.1069, -112.1129' },
@@ -46,7 +62,24 @@ export const LOCATION_PRESETS: LocationPreset[] = [
   { name: 'Norwegian Fjords', region: 'Geiranger, Norway', coords: '62.1008, 7.2059' },
 ];
 
-type DockTab = 'vegetation' | 'terrain' | 'atmosphere' | 'teleport';
+const OBSERVER_LAT_PRESETS = [
+  { label: 'Eq 0°', coords: '-0.1521, 37.3084', title: 'Equatorial sky (Mount Kenya)' },
+  { label: '47°N', coords: '46.6535, 25.0293', title: 'Northern mid-latitude (Carpathians)' },
+  { label: '78°N', coords: '78.2232, 15.6267', title: 'High Arctic / Polar sky (Svalbard)' },
+  { label: '44°S', coords: '-43.5950, 170.1418', title: 'Southern Hemisphere sky (Aoraki / Mt Cook)' },
+] as const;
+
+function shiftIsoDate(dateIso: string, deltaDays: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateIso);
+  if (!m) return dateIso;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  const y = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const da = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${da}`;
+}
+
+type DockTab = 'vegetation' | 'terrain' | 'atmosphere' | 'clouds' | 'teleport';
 
 interface ControlsOverlayProps {
   hud: HudSnapshot;
@@ -65,7 +98,17 @@ interface ControlsOverlayProps {
   clockMode: SkyClockMode;
   timeSpeed: number;
   constellationsEnabled: boolean;
+  milkyWayIntensity: number;
+  moonClarityAid: boolean;
   weather: WeatherType;
+  cloudRegime: CloudRegimeId;
+  cloudCoverage: number;
+  cloudAltitudeOffsetM: number;
+  cloudWindSpeedMps: number;
+  cloudWindDirDeg: number;
+  cloudEvolutionSpeed: number;
+  cloudGodRays: boolean;
+  cloudQuality: CloudQualityId;
   audioEnabled: boolean;
   showHelp: boolean;
   onCoordInputChange: (val: string) => void;
@@ -86,7 +129,17 @@ interface ControlsOverlayProps {
   onClockModeToggle: () => void;
   onTimeSpeedChange: (speed: number) => void;
   onConstellationsToggle: (enabled: boolean) => void;
+  onMilkyWayIntensityChange: (val: number) => void;
+  onMoonClarityAidToggle: (enabled: boolean) => void;
   onWeatherChange: (val: WeatherType) => void;
+  onCloudRegimeChange: (regime: CloudRegimeId) => void;
+  onCloudCoverageChange: (val: number) => void;
+  onCloudAltitudeOffsetChange: (offsetM: number) => void;
+  onCloudWindSpeedChange: (speedMps: number) => void;
+  onCloudWindDirChange: (dirDeg: number) => void;
+  onCloudEvolutionSpeedChange: (speed: number) => void;
+  onCloudGodRaysToggle: (enabled: boolean) => void;
+  onCloudQualityChange: (quality: CloudQualityId) => void;
   onAudioToggle: () => void;
   onFlyToggle: () => void;
   onSnapshot: () => void;
@@ -110,7 +163,17 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   clockMode,
   timeSpeed,
   constellationsEnabled,
+  milkyWayIntensity,
+  moonClarityAid,
   weather,
+  cloudRegime,
+  cloudCoverage,
+  cloudAltitudeOffsetM,
+  cloudWindSpeedMps,
+  cloudWindDirDeg,
+  cloudEvolutionSpeed,
+  cloudGodRays,
+  cloudQuality,
   audioEnabled,
   showHelp,
   onCoordInputChange,
@@ -131,7 +194,17 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   onClockModeToggle,
   onTimeSpeedChange,
   onConstellationsToggle,
+  onMilkyWayIntensityChange,
+  onMoonClarityAidToggle,
   onWeatherChange,
+  onCloudRegimeChange,
+  onCloudCoverageChange,
+  onCloudAltitudeOffsetChange,
+  onCloudWindSpeedChange,
+  onCloudWindDirChange,
+  onCloudEvolutionSpeedChange,
+  onCloudGodRaysToggle,
+  onCloudQualityChange,
   onAudioToggle,
   onFlyToggle,
   onSnapshot,
@@ -140,6 +213,36 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   const [dockOpen, setDockOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<DockTab>('vegetation');
   const [presetsOpen, setPresetsOpen] = useState(false);
+  const [obsLatDraft, setObsLatDraft] = useState(() => hud.lat.toFixed(4));
+  const [obsLonDraft, setObsLonDraft] = useState(() => hud.lon.toFixed(4));
+
+  useEffect(() => {
+    const parsedLat = Number(obsLatDraft);
+    const parsedLon = Number(obsLonDraft);
+    if (
+      !Number.isFinite(parsedLat) ||
+      !Number.isFinite(parsedLon) ||
+      Math.abs(parsedLat - hud.lat) > 0.02 ||
+      Math.abs(parsedLon - hud.lon) > 0.02
+    ) {
+      setObsLatDraft(hud.lat.toFixed(4));
+      setObsLonDraft(hud.lon.toFixed(4));
+    }
+  }, [hud.lat, hud.lon]);
+
+  const applyObserverLatLon = (e: React.FormEvent) => {
+    e.preventDefault();
+    const lat = Number(obsLatDraft);
+    const lon = Number(obsLonDraft);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    const clampedLat = Math.max(-85, Math.min(85, lat));
+    const wrappedLon = ((((lon + 180) % 360) + 360) % 360) - 180;
+    const formatted = `${clampedLat.toFixed(4)}, ${wrappedLon.toFixed(4)}`;
+    setObsLatDraft(clampedLat.toFixed(4));
+    setObsLonDraft(wrappedLon.toFixed(4));
+    onCoordInputChange(formatted);
+    onTeleport(formatted);
+  };
 
   return (
     <>
@@ -299,6 +402,7 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                     { id: 'vegetation', label: 'Vegetation', icon: Trees },
                     { id: 'terrain', label: 'Terrain & OSM', icon: Mountain },
                     { id: 'atmosphere', label: 'Atmosphere', icon: Sun },
+                    { id: 'clouds', label: 'Clouds', icon: Cloud },
                     { id: 'teleport', label: 'Coordinates', icon: Sliders },
                   ].map((tab) => {
                     const Icon = tab.icon;
@@ -551,63 +655,148 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                         </button>
                       ))}
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-                      <label htmlFor="sky-date" className="flex items-center gap-1.5 text-xs text-slate-300">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <div className="flex items-center gap-1">
                         <Calendar className="h-3.5 w-3.5 text-slate-400" />
-                        <span>Date</span>
+                        <button
+                          type="button"
+                          aria-label="Previous day"
+                          onClick={() => onDateIsoChange(shiftIsoDate(dateIso, -1))}
+                          className="rounded-md border border-white/10 bg-slate-900 p-1 text-slate-300 transition-colors hover:bg-slate-800 hover:text-white"
+                          title="Previous Day"
+                        >
+                          <ChevronLeft className="h-3 w-3" />
+                        </button>
                         <input
                           id="sky-date"
+                          aria-label="Sky date"
                           type="date"
                           value={dateIso}
                           onChange={(e) => onDateIsoChange(e.target.value)}
                           className="rounded-lg border border-white/12 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white focus:border-emerald-500 focus:outline-none"
                         />
-                      </label>
+                        <button
+                          type="button"
+                          aria-label="Next day"
+                          onClick={() => onDateIsoChange(shiftIsoDate(dateIso, 1))}
+                          className="rounded-md border border-white/10 bg-slate-900 p-1 text-slate-300 transition-colors hover:bg-slate-800 hover:text-white"
+                          title="Next Day"
+                        >
+                          <ChevronRight className="h-3 w-3" />
+                        </button>
+                      </div>
 
-                      <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-200">
-                        <input
-                          id="constellations-toggle"
-                          type="checkbox"
-                          checked={constellationsEnabled}
-                          onChange={(e) => onConstellationsToggle(e.target.checked)}
-                          className="h-3.5 w-3.5 rounded accent-sky-400"
-                        />
-                        <Sparkles className="h-3.5 w-3.5 text-sky-400" />
-                        <span>Constellations</span>
-                      </label>
+                      <div className="flex items-center gap-3">
+                        <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-200">
+                          <input
+                            id="constellations-toggle"
+                            type="checkbox"
+                            checked={constellationsEnabled}
+                            onChange={(e) => onConstellationsToggle(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded accent-sky-400"
+                          />
+                          <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                          <span>Constellations</span>
+                        </label>
+
+                        <label
+                          className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-200"
+                          title="Optional 3.5x apparent zoom aid (off = true 0.5° angular scale)"
+                        >
+                          <input
+                            id="moon-clarity-toggle"
+                            type="checkbox"
+                            checked={moonClarityAid}
+                            onChange={(e) => onMoonClarityAidToggle(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded accent-amber-300"
+                          />
+                          <Eye className="h-3.5 w-3.5 text-amber-200" />
+                          <span>Moon Aid</span>
+                        </label>
+                      </div>
                     </div>
+
+                    <form onSubmit={applyObserverLatLon} className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      <input
+                        aria-label="Observer latitude"
+                        type="number"
+                        step="0.01"
+                        min="-85"
+                        max="85"
+                        value={obsLatDraft}
+                        onChange={(e) => setObsLatDraft(e.target.value)}
+                        className="w-[74px] rounded-md border border-white/12 bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-white focus:border-emerald-500 focus:outline-none"
+                        title="Observer Latitude (°)"
+                      />
+                      <input
+                        aria-label="Observer longitude"
+                        type="number"
+                        step="0.01"
+                        min="-180"
+                        max="180"
+                        value={obsLonDraft}
+                        onChange={(e) => setObsLonDraft(e.target.value)}
+                        className="w-[78px] rounded-md border border-white/12 bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-white focus:border-emerald-500 focus:outline-none"
+                        title="Observer Longitude (°)"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-md bg-emerald-600/85 px-2 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-emerald-500"
+                      >
+                        Go
+                      </button>
+                      <div className="ml-auto flex items-center gap-1">
+                        {OBSERVER_LAT_PRESETS.map((p) => (
+                          <button
+                            key={p.label}
+                            type="button"
+                            title={p.title}
+                            onClick={() => {
+                              const [latStr, lonStr] = p.coords.split(',').map((s) => s.trim());
+                              setObsLatDraft(latStr);
+                              setObsLonDraft(lonStr);
+                              onCoordInputChange(p.coords);
+                              onTeleport(p.coords);
+                            }}
+                            className="rounded-md border border-white/8 bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-emerald-500/50 hover:text-white"
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </form>
                   </div>
 
                   <div className="space-y-2.5">
-                    <div>
-                      <div className="mb-1 flex items-center justify-between text-xs">
-                        <label htmlFor="time-speed" className="font-medium text-slate-300">Cycle Speed</label>
-                        <span className="font-mono tabular-nums text-emerald-400">
-                          {timeSpeed === 0 ? 'Paused' : `${timeSpeed} min/s`}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <input
-                          id="time-speed"
-                          type="range"
-                          min="0"
-                          max="120"
-                          step="1"
-                          value={timeSpeed}
-                          onChange={(e) => onTimeSpeedChange(+e.target.value)}
-                          className="h-1.5 flex-1 cursor-pointer accent-emerald-500"
-                        />
-                        <div className="flex items-center gap-1">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <div className="mb-1 flex items-center justify-between text-xs">
+                          <label htmlFor="time-speed" className="font-medium text-slate-300">Cycle Speed</label>
+                          <span className="font-mono tabular-nums text-emerald-400">
+                            {timeSpeed === 0 ? 'Paused' : `${timeSpeed} m/s`}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            id="time-speed"
+                            type="range"
+                            min="0"
+                            max="120"
+                            step="1"
+                            value={timeSpeed}
+                            onChange={(e) => onTimeSpeedChange(+e.target.value)}
+                            className="h-1.5 flex-1 cursor-pointer accent-emerald-500"
+                          />
                           {[
-                            { speed: 0, label: 'Pause' },
-                            { speed: 5, label: '5m/s' },
-                            { speed: 30, label: '30m/s' },
+                            { speed: 0, label: '0' },
+                            { speed: 30, label: '30m' },
                           ].map((s) => (
                             <button
                               key={s.speed}
                               type="button"
                               onClick={() => onTimeSpeedChange(s.speed)}
-                              className={`rounded-md border px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                              className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors ${
                                 timeSpeed === s.speed
                                   ? 'border-emerald-500/60 bg-emerald-600/25 text-emerald-200'
                                   : 'border-white/8 bg-slate-900 text-slate-300 hover:bg-slate-800'
@@ -617,6 +806,23 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                             </button>
                           ))}
                         </div>
+                      </div>
+
+                      <div>
+                        <div className="mb-1 flex items-center justify-between text-xs">
+                          <label htmlFor="milky-way-intensity" className="font-medium text-slate-300">Milky Way</label>
+                          <span className="font-mono tabular-nums text-sky-300">{milkyWayIntensity.toFixed(1)}x</span>
+                        </div>
+                        <input
+                          id="milky-way-intensity"
+                          type="range"
+                          min="0"
+                          max="2"
+                          step="0.1"
+                          value={milkyWayIntensity}
+                          onChange={(e) => onMilkyWayIntensityChange(+e.target.value)}
+                          className="h-1.5 w-full cursor-pointer accent-sky-400"
+                        />
                       </div>
                     </div>
 
@@ -651,18 +857,198 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                       data-testid="astro-readout"
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/4 px-3 py-1.5 text-[11px] text-slate-300"
                     >
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <Moon className="h-3.5 w-3.5 text-amber-200" />
                         <span>
                           {hud.moonPhaseName} · {Math.round(hud.moonIllumination * 100)}%
                         </span>
                         <span className="font-mono text-slate-400">
-                          (Alt {Math.round(hud.moonAltitudeDeg)}°)
+                          Alt {Math.round(hud.moonAltitudeDeg)}° · Az {Math.round(hud.moonAzimuthDeg)}° · Tilt {Math.round(hud.moonParallacticAngleDeg)}°
                         </span>
                       </div>
-                      <div className="font-mono tabular-nums text-sky-300">
-                        LST {formatSolarTime(hud.lstHours)}
+                      <div className="flex items-center gap-2 font-mono tabular-nums">
+                        {hud.visiblePlanets.length > 0 && (
+                          <span className="text-amber-200/90" title="Visible planets above horizon">
+                            {hud.visiblePlanets.join(', ')}
+                          </span>
+                        )}
+                        <span className="text-sky-300">LST {formatSolarTime(hud.lstHours)}</span>
                       </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === 'clouds' && (
+                <div className="space-y-3" data-testid="clouds-panel">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-2.5">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(
+                        ['cumulus', 'stratocumulus', 'alpine_sea', 'overcast_storm', 'cirrus_fair'] as const
+                      ).map((rid) => {
+                        const r = CLOUD_REGIME_PRESETS[rid];
+                        const active = cloudRegime === rid;
+                        return (
+                          <button
+                            key={rid}
+                            type="button"
+                            onClick={() => onCloudRegimeChange(rid)}
+                            title={r.description}
+                            className={`rounded-lg border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                              active
+                                ? 'border-sky-400/60 bg-sky-600/30 text-sky-200'
+                                : 'border-white/8 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-white'
+                            }`}
+                          >
+                            {r.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-200">
+                        <input
+                          id="cloud-godrays-toggle"
+                          type="checkbox"
+                          checked={cloudGodRays}
+                          onChange={(e) => onCloudGodRaysToggle(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded accent-amber-400"
+                        />
+                        <span>God Rays</span>
+                      </label>
+
+                      <div className="flex items-center gap-1 rounded-lg border border-white/8 bg-slate-900 p-0.5">
+                        {(['low', 'balanced', 'high'] as const).map((qid) => {
+                          const q = CLOUD_QUALITY_PRESETS[qid];
+                          const active = cloudQuality === qid;
+                          return (
+                            <button
+                              key={qid}
+                              type="button"
+                              onClick={() => onCloudQualityChange(qid)}
+                              title={q.description}
+                              className={`rounded-md px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                                active
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'text-slate-300 hover:bg-white/8 hover:text-white'
+                              }`}
+                            >
+                              {q.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-xs">
+                        <label htmlFor="cloud-cover" className="text-slate-300">Cover</label>
+                        <span className="font-mono tabular-nums text-sky-300">
+                          {Math.round(cloudCoverage * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="cloud-cover"
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.02"
+                        value={cloudCoverage}
+                        onChange={(e) => onCloudCoverageChange(+e.target.value)}
+                        className="h-1.5 w-full cursor-pointer accent-sky-400"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-xs">
+                        <label htmlFor="cloud-alt-offset" className="text-slate-300">Altitude</label>
+                        <span className="font-mono tabular-nums text-emerald-400">
+                          {cloudAltitudeOffsetM >= 0 ? '+' : ''}{cloudAltitudeOffsetM} m
+                        </span>
+                      </div>
+                      <input
+                        id="cloud-alt-offset"
+                        type="range"
+                        min="-1200"
+                        max="2400"
+                        step="50"
+                        value={cloudAltitudeOffsetM}
+                        onChange={(e) => onCloudAltitudeOffsetChange(+e.target.value)}
+                        className="h-1.5 w-full cursor-pointer accent-emerald-500"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-xs">
+                        <label htmlFor="cloud-wind-speed" className="text-slate-300">Wind</label>
+                        <span className="font-mono tabular-nums text-sky-300">{cloudWindSpeedMps} m/s</span>
+                      </div>
+                      <input
+                        id="cloud-wind-speed"
+                        type="range"
+                        min="0"
+                        max="45"
+                        step="1"
+                        value={cloudWindSpeedMps}
+                        onChange={(e) => onCloudWindSpeedChange(+e.target.value)}
+                        className="h-1.5 w-full cursor-pointer accent-sky-400"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-xs">
+                        <label htmlFor="cloud-wind-dir" className="text-slate-300">Heading</label>
+                        <span className="font-mono tabular-nums text-slate-300">{cloudWindDirDeg}°</span>
+                      </div>
+                      <input
+                        id="cloud-wind-dir"
+                        type="range"
+                        min="0"
+                        max="355"
+                        step="5"
+                        value={cloudWindDirDeg}
+                        onChange={(e) => onCloudWindDirChange(+e.target.value)}
+                        className="h-1.5 w-full cursor-pointer accent-sky-400"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-xs">
+                        <label htmlFor="cloud-evol-speed" className="text-slate-300">Morph</label>
+                        <span className="font-mono tabular-nums text-emerald-400">
+                          {cloudEvolutionSpeed.toFixed(1)}x
+                        </span>
+                      </div>
+                      <input
+                        id="cloud-evol-speed"
+                        type="range"
+                        min="0"
+                        max="3"
+                        step="0.1"
+                        value={cloudEvolutionSpeed}
+                        onChange={(e) => onCloudEvolutionSpeedChange(+e.target.value)}
+                        className="h-1.5 w-full cursor-pointer accent-emerald-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-white/4 px-3 py-1.5 text-[11px] text-slate-300">
+                    <div className="flex items-center gap-1.5">
+                      <Cloud className="h-3.5 w-3.5 text-sky-300" />
+                      <span>
+                        Deck {hud.cloudBaseM.toLocaleString()}–{hud.cloudTopM.toLocaleString()} m
+                      </span>
+                      <span className="text-slate-500">·</span>
+                      <span className="text-slate-400">
+                        Cirrus {hud.cloudCirrusM.toLocaleString()} m
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 font-mono text-slate-400">
+                      <Wind className="h-3 w-3 text-sky-300" />
+                      <span>{CLOUD_REGIME_PRESETS[cloudRegime].description}</span>
                     </div>
                   </div>
                 </div>
