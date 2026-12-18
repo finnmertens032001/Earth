@@ -81,6 +81,11 @@ import {
   WaterPolygon,
   WaterwayFeature,
 } from './water';
+import type {
+  OceanWorkerBuildRequest,
+  OceanWorkerBuildResponse,
+  OceanWorkerChunkPayload,
+} from './oceanDataWorker';
 import {
   buildBirchGeometry,
   buildBoulderGeometry,
@@ -236,6 +241,7 @@ interface ChunkData {
   waterBandMask?: Uint8Array | null;
   oceanMask?: Uint8Array | null;
   oceanPixelCount?: number;
+  oceanRevision?: number;
   waterReady?: boolean;
   demWater?: Uint8Array | null;
   demCoastalCount?: number;
@@ -633,6 +639,15 @@ export class TerrainEngine {
   private oceanMesh: THREE.Mesh;
   private oceanMaskDirty = false;
   private lastOceanCenter: [number, number] = [1e9, 1e9];
+  private oceanWorker: Worker | null = null;
+  private oceanWorkerDisabled = false;
+  private oceanWorkerGen = 0;
+  private oceanWorkerReqId = 0;
+  private oceanWorkerInFlight = false;
+  private oceanPendingRebuild = false;
+  private oceanWorkerResetPending = true;
+  private oceanSentChunkRevs = new Map<string, number>();
+  private oceanPendingMeta = new Map<number, { gen: number; bounds: BBox2D; center: [number, number] }>();
 
   // Weather particles
   private particleSystem: THREE.Points | null = null;
@@ -3929,6 +3944,7 @@ export class TerrainEngine {
     c.demWater = dem.grid;
     c.demCoastalCount = dem.coastalCount;
     c.demLakeCount = dem.lakeCount;
+    c.oceanRevision = (c.oceanRevision ?? 0) + 1;
     if (dem.coastalCount >= 12) {
       this.oceanMaskDirty = true;
     }
@@ -4065,6 +4081,10 @@ export class TerrainEngine {
     });
 
     c.waterNeighborKey = neighborKey;
+    c.oceanRevision = (c.oceanRevision ?? 0) + 1;
+    if ((c.oceanPixelCount ?? 0) > 0 || (c.demCoastalCount ?? 0) > 0 || this.oceanMesh.visible || this.hasOsmCoastline) {
+      this.oceanMaskDirty = true;
+    }
     if (!c.waterTexUniform) {
       c.waterTexUniform = { value: this.dummyDryWaterTex };
     }
@@ -4379,6 +4399,74 @@ export class TerrainEngine {
     }
   }
 
+  private getChunkWaterState(c: ChunkData): {
+    waterState: 0 | 1 | 2;
+    smoothWaterRgba: Uint8Array | null;
+  } {
+    if (!c.waterTex) return { waterState: 0, smoothWaterRgba: null };
+    if (c.waterTex === this.dummyDryWaterTex) return { waterState: 1, smoothWaterRgba: null };
+    if (c.waterTex === this.dummyDeepWaterTex) return { waterState: 2, smoothWaterRgba: null };
+    return {
+      waterState: 0,
+      smoothWaterRgba: (c.waterTex.image.data as Uint8Array) ?? null,
+    };
+  }
+
+  private getOceanWorker(): Worker | null {
+    if (this.oceanWorkerDisabled || typeof Worker === 'undefined') return null;
+    if (this.oceanWorker) return this.oceanWorker;
+    try {
+      const worker = new Worker(new URL('./oceanDataWorker.ts', import.meta.url), { type: 'module' });
+      worker.onmessage = (e: MessageEvent<OceanWorkerBuildResponse>) => {
+        const msg = e.data;
+        const meta = this.oceanPendingMeta.get(msg.id);
+        this.oceanPendingMeta.delete(msg.id);
+        this.oceanWorkerInFlight = false;
+
+        if (!this.disposed && meta && meta.gen === this.oceanWorkerGen && msg.buffer) {
+          const buf = new Float32Array(msg.buffer);
+          const img = this.oceanDataTex.image as { data: Float32Array; width: number; height: number };
+          img.data = buf;
+          img.width = msg.texSize;
+          img.height = msg.texSize;
+          this.oceanDataTex.needsUpdate = true;
+
+          this.oceanUniforms.uOceanBounds.value.set(
+            meta.bounds.minX,
+            meta.bounds.minZ,
+            Math.max(10, meta.bounds.maxX - meta.bounds.minX),
+            Math.max(10, meta.bounds.maxZ - meta.bounds.minZ)
+          );
+          this.oceanUniforms.uOceanHasMask.value = 1;
+          this.oceanUniforms.uOceanTexSize.value = msg.texSize;
+          this.terrainUniforms.uOceanActive.value = 1;
+          this.oceanMesh.visible = true;
+          this.lastOceanCenter = meta.center;
+        }
+
+        if (!this.disposed && this.oceanPendingRebuild) {
+          this.oceanPendingRebuild = false;
+          this.refreshOceanMask();
+        }
+      };
+      worker.onerror = () => {
+        this.oceanWorkerDisabled = true;
+        this.oceanWorkerInFlight = false;
+        this.oceanPendingMeta.clear();
+        this.oceanWorker = null;
+        if (!this.disposed) {
+          this.oceanPendingRebuild = false;
+          this.refreshOceanMask();
+        }
+      };
+      this.oceanWorker = worker;
+      return worker;
+    } catch {
+      this.oceanWorkerDisabled = true;
+      return null;
+    }
+  }
+
   private refreshOceanMask(): void {
     let totalCoastal = 0;
     let totalVectorOcean = 0;
@@ -4386,18 +4474,9 @@ export class TerrainEngine {
     let minZ = Infinity;
     let maxX = -Infinity;
     let maxZ = -Infinity;
-    const loadedChunks: OceanDataChunkInput[] = [];
 
     for (const c of this.chunks.values()) {
       if (c.dead || !c.H) continue;
-      loadedChunks.push({
-        x: c.x,
-        y: c.y,
-        H: c.H,
-        demWater: c.demWater,
-        oceanMask: c.oceanMask,
-        waterMask: c.waterBinaryMask,
-      });
       totalCoastal += c.demCoastalCount ?? 0;
       totalVectorOcean += c.oceanPixelCount ?? 0;
       const ox = (c.x - this.tx0) * this.cs;
@@ -4410,6 +4489,7 @@ export class TerrainEngine {
 
     const hasOcean = (this.hasOsmCoastline || totalCoastal >= 20 || totalVectorOcean >= 64) && minX < maxX;
     if (!hasOcean) {
+      this.oceanPendingRebuild = false;
       this.oceanMesh.visible = false;
       this.oceanUniforms.uOceanHasMask.value = 0;
       this.terrainUniforms.uOceanActive.value = 0;
@@ -4429,6 +4509,128 @@ export class TerrainEngine {
       maxX: fMinX < fMaxX - 64 ? fMaxX : maxX,
       maxZ: fMinZ < fMaxZ - 64 ? fMaxZ : maxZ,
     };
+
+    const worker = this.getOceanWorker();
+    if (worker) {
+      if (this.oceanWorkerInFlight) {
+        this.oceanPendingRebuild = true;
+        return;
+      }
+
+      const removedKeys: string[] = [];
+      for (const key of this.oceanSentChunkRevs.keys()) {
+        const cur = this.chunks.get(key);
+        if (!cur || cur.dead || !cur.H) {
+          removedKeys.push(key);
+        }
+      }
+      for (let i = 0; i < removedKeys.length; i++) {
+        this.oceanSentChunkRevs.delete(removedKeys[i]);
+      }
+
+      const upserts: OceanWorkerChunkPayload[] = [];
+      const transferables: Transferable[] = [];
+      for (const [key, c] of this.chunks.entries()) {
+        if (c.dead || !c.H) continue;
+        const rev = c.oceanRevision ?? 0;
+        if (!this.oceanWorkerResetPending && this.oceanSentChunkRevs.get(key) === rev) {
+          continue;
+        }
+        const hCopy = new Float32Array(c.H);
+        transferables.push(hCopy.buffer);
+
+        let demSeaBuffer: ArrayBuffer | undefined;
+        if (c.demWater) {
+          const ds = new Uint8Array(c.demWater.length);
+          for (let i = 0; i < c.demWater.length; i++) {
+            if (c.demWater[i] === DemWaterType.CoastalSea) ds[i] = 1;
+          }
+          demSeaBuffer = ds.buffer;
+          transferables.push(demSeaBuffer);
+        }
+
+        let oceanMaskBuffer: ArrayBuffer | undefined;
+        if (c.oceanMask) {
+          const om = new Uint8Array(c.oceanMask);
+          oceanMaskBuffer = om.buffer;
+          transferables.push(oceanMaskBuffer);
+        }
+
+        const { waterState, smoothWaterRgba } = this.getChunkWaterState(c);
+        let waterSdfBuffer: ArrayBuffer | undefined;
+        if (waterState === 0 && smoothWaterRgba) {
+          const pxCount = MASK_SIZE * MASK_SIZE;
+          const sdf = new Uint8Array(pxCount);
+          for (let i = 0; i < pxCount; i++) {
+            sdf[i] = smoothWaterRgba[i * 4];
+          }
+          waterSdfBuffer = sdf.buffer;
+          transferables.push(waterSdfBuffer);
+        }
+
+        let waterMaskBuffer: ArrayBuffer | undefined;
+        if (!c.waterTex && c.waterBinaryMask) {
+          const wm = new Uint8Array(c.waterBinaryMask);
+          waterMaskBuffer = wm.buffer;
+          transferables.push(waterMaskBuffer);
+        }
+
+        upserts.push({
+          key,
+          x: c.x,
+          y: c.y,
+          hBuffer: hCopy.buffer,
+          demSeaBuffer,
+          oceanMaskBuffer,
+          waterMaskBuffer,
+          waterSdfBuffer,
+          waterState,
+        });
+        this.oceanSentChunkRevs.set(key, rev);
+      }
+
+      const id = ++this.oceanWorkerReqId;
+      const resetAll = this.oceanWorkerResetPending;
+      this.oceanWorkerResetPending = false;
+      this.oceanWorkerInFlight = true;
+      this.oceanPendingMeta.set(id, {
+        gen: this.oceanWorkerGen,
+        bounds,
+        center: [this.player.pos.x, this.player.pos.z],
+      });
+
+      const req: OceanWorkerBuildRequest = {
+        id,
+        gen: this.oceanWorkerGen,
+        bounds,
+        tx0: this.tx0,
+        ty0: this.ty0,
+        cs: this.cs,
+        texSize: OCEAN_TEX_SIZE,
+        upserts,
+        removedKeys,
+        resetAll,
+      };
+      worker.postMessage(req, transferables);
+      return;
+    }
+
+    // Synchronous fallback when Web Workers are unavailable
+    const loadedChunks: OceanDataChunkInput[] = [];
+    for (const c of this.chunks.values()) {
+      if (c.dead || !c.H) continue;
+      const { waterState, smoothWaterRgba } = this.getChunkWaterState(c);
+      loadedChunks.push({
+        x: c.x,
+        y: c.y,
+        H: c.H,
+        demWater: c.demWater,
+        oceanMask: c.oceanMask,
+        waterMask: c.waterBinaryMask,
+        smoothWaterRgba,
+        waterState,
+      });
+    }
 
     updateOceanDataTexture(this.oceanDataTex, bounds, loadedChunks, this.tx0, this.ty0, this.cs);
 
@@ -6168,6 +6370,12 @@ export class TerrainEngine {
     this.oceanUniforms.uOceanHasMask.value = 0;
     this.terrainUniforms.uOceanActive.value = 0;
     this.oceanMaskDirty = false;
+    this.oceanWorkerGen++;
+    this.oceanWorkerInFlight = false;
+    this.oceanPendingRebuild = false;
+    this.oceanWorkerResetPending = true;
+    this.oceanSentChunkRevs.clear();
+    this.oceanPendingMeta.clear();
     this.lastOceanCenter = [1e9, 1e9];
     this.hasTerrainBounds = false;
     this.clearVegetationPatches();
@@ -6535,6 +6743,12 @@ export class TerrainEngine {
     this.oceanMesh.geometry.dispose();
     this.oceanMat.dispose();
     this.oceanDataTex.dispose();
+    if (this.oceanWorker) {
+      this.oceanWorker.terminate();
+      this.oceanWorker = null;
+    }
+    this.oceanSentChunkRevs.clear();
+    this.oceanPendingMeta.clear();
     this.clearVegetationPatches();
     for (const g of Object.values(this.vegGeos)) g.dispose();
     for (const m of Object.values(this.vegMats)) {

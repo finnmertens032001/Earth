@@ -12,6 +12,7 @@ import {
   WaterBandCell,
 } from './waterMask';
 import { TILE_RES } from './math';
+import { computeOceanDataBuffer, DEM_WATER_COASTAL_SEA } from './oceanAtlas';
 import { updateOceanDataTexture } from './water';
 
 test('rasterizeVectorWaterTiles stamps z14 water polygons with island holes and waterway lines', () => {
@@ -392,4 +393,121 @@ test('buildSmoothWaterTextureData handles fast paths, shoreline SDF/depth ramp, 
   const shallowG = leftTex.rgba[(16 * size + 16) * 4 + 1];
   assert.ok(landR < 128 && shoreR >= 128);
   assert.ok(deepG > shallowG, 'Offshore depth G channel must increase away from shore');
+});
+
+test('computeOceanDataBuffer produces smooth diagonal shoreline coverage and isotropic shoreProx without stair-steps', () => {
+  const TEX_SIZE = 64;
+  const H = new Float32Array(TILE_RES * TILE_RES);
+  const demWater = new Uint8Array(TILE_RES * TILE_RES);
+
+  // Diagonal coastline across chunk (bottom-right sea at h=0, upper-left rising slope)
+  for (let z = 0; z < TILE_RES; z++) {
+    for (let x = 0; x < TILE_RES; x++) {
+      const k = z * TILE_RES + x;
+      const d = x + z - 255;
+      if (d >= 0) {
+        H[k] = 0.0;
+        demWater[k] = DEM_WATER_COASTAL_SEA;
+      } else {
+        H[k] = Math.min(35, -d * 0.25);
+      }
+    }
+  }
+
+  const out = computeOceanDataBuffer(
+    { minX: 0, minZ: 0, maxX: 1280, maxZ: 1280 },
+    [{ x: 0, y: 0, H, demWater }],
+    0,
+    0,
+    1280,
+    TEX_SIZE
+  );
+
+  // Sample strictly along main anti-diagonal normal (x === y -> step away from diagonal x+y=63)
+  let prevCov = -1;
+  let prevProx = 2;
+  for (let step = 0; step < 6; step++) {
+    const p = 32 + step * 3;
+    const idx = (p * TEX_SIZE + p) * 4;
+    const cov = out[idx + 2];
+    const prox = out[idx + 1];
+    assert.ok(cov >= prevCov - 1e-4, `Expected monotonic shoreline coverage offshore at step ${step}: ${cov} >= ${prevCov}`);
+    assert.ok(prox <= prevProx + 1e-4, `Expected monotonic isotropic shoreProx decay offshore at step ${step}: ${prox} <= ${prevProx}`);
+    prevCov = cov;
+    prevProx = prox;
+  }
+
+  // Deep dry upper-left is dry (cov ~ 0), deep offshore bottom-right is open ocean (cov ~ 1, negative depth)
+  const dryIdx = (8 * TEX_SIZE + 8) * 4;
+  const seaIdx = (56 * TEX_SIZE + 56) * 4;
+  assert.ok(out[dryIdx + 2] < 0.05, `Expected dry corner cov near 0, got ${out[dryIdx + 2]}`);
+  assert.ok(out[seaIdx + 2] > 0.95, `Expected open sea corner cov near 1, got ${out[seaIdx + 2]}`);
+  assert.ok(out[seaIdx] < -5.0, `Expected deep bathymetry offshore, got ${out[seaIdx]}`);
+});
+
+test('computeOceanDataBuffer aligns pier/island contours with shared smoothWaterRgba while isolating elevated inland water', () => {
+  const TEX_SIZE = 64;
+  const MASK = 512;
+  const H = new Float32Array(TILE_RES * TILE_RES);
+  const waterMask = new Uint8Array(MASK * MASK);
+
+  // Terrain layout (chunk 1280m):
+  // Left half (u < 0.65): 0m harbor water EXCEPT dry pier/island at u in [0.18..0.34], v in [0.35..0.65] (elevated slightly +1.8m)
+  // Right edge (u > 0.80): elevated plateau (h=120m) with a mountain pond at u in [0.84..0.94], v in [0.35..0.65]
+  for (let z = 0; z < TILE_RES; z++) {
+    const v = z / (TILE_RES - 1);
+    for (let x = 0; x < TILE_RES; x++) {
+      const u = x / (TILE_RES - 1);
+      const inPier = u >= 0.18 && u <= 0.34 && v >= 0.35 && v <= 0.65;
+      if (u <= 0.62) {
+        H[z * TILE_RES + x] = inPier ? 2.2 : 0.0;
+      } else if (u < 0.74) {
+        H[z * TILE_RES + x] = ((u - 0.62) / 0.12) * 120.0;
+      } else {
+        H[z * TILE_RES + x] = 120.0;
+      }
+    }
+  }
+
+  for (let my = 0; my < MASK; my++) {
+    const v = my / (MASK - 1);
+    for (let mx = 0; mx < MASK; mx++) {
+      const u = mx / (MASK - 1);
+      const inPier = u >= 0.18 && u <= 0.34 && v >= 0.35 && v <= 0.65;
+      const inMountainPond = u >= 0.84 && u <= 0.94 && v >= 0.35 && v <= 0.65;
+      if ((u <= 0.62 && !inPier) || inMountainPond) {
+        waterMask[my * MASK + mx] = 1;
+      }
+    }
+  }
+
+  const smoothWater = buildSmoothWaterTextureData({
+    waterMask,
+    size: MASK,
+    chunkSizeM: 1280,
+  });
+
+  const out = computeOceanDataBuffer(
+    { minX: 0, minZ: 0, maxX: 1280, maxZ: 1280 },
+    [{ x: 0, y: 0, H, waterMask, smoothWaterRgba: smoothWater.rgba }],
+    0,
+    0,
+    1280,
+    TEX_SIZE
+  );
+
+  // Pier/island center (u=0.26, v=0.50 -> texel 16, 32): stays dry (cov < 0.3, elevation > 0) -> no ghost outline
+  const pierIdx = (32 * TEX_SIZE + 16) * 4;
+  assert.ok(out[pierIdx + 2] < 0.3, `Expected dry pier center cov < 0.3, got ${out[pierIdx + 2]}`);
+  assert.ok(out[pierIdx] > 0.5, `Expected positive elevation on pier/island, got ${out[pierIdx]}`);
+
+  // Harbor water beside pier (u=0.45, v=0.50 -> texel 29, 32): continuous sea water with negative depth
+  const harborIdx = (32 * TEX_SIZE + 29) * 4;
+  assert.ok(out[harborIdx + 2] > 0.85, `Expected harbor water cov > 0.85, got ${out[harborIdx + 2]}`);
+  assert.ok(out[harborIdx] < -0.5, `Expected negative depth in harbor water, got ${out[harborIdx]}`);
+
+  // Elevated 120m mountain pond (u=0.89, v=0.50 -> texel 57, 32): gated out cleanly (cov === 0, elevation > 100)
+  const pondIdx = (32 * TEX_SIZE + 57) * 4;
+  assert.equal(out[pondIdx + 2], 0, 'Elevated mountain pond must not leak into sea-level ocean atlas');
+  assert.ok(out[pondIdx] > 100, `Expected 120m elevation preserved at mountain pond, got ${out[pondIdx]}`);
 });

@@ -1,6 +1,8 @@
 import * as THREE from 'three';
-import { bicubicH, clamp, TILE_RES } from './math';
+import { clamp, TILE_RES } from './math';
 import { MASK_SIZE } from './vegetationRules';
+import { computeOceanDataBuffer, type OceanDataChunkInput } from './oceanAtlas';
+export type { OceanDataChunkInput };
 
 export interface LatLonPoint {
   lat: number;
@@ -1333,21 +1335,9 @@ export function createOceanClipmapGeometry(
   return geo;
 }
 
-export interface OceanDataChunkInput {
-  x: number;
-  y: number;
-  H: Float32Array;
-  demWater?: Uint8Array | null;
-  oceanMask?: Uint8Array | null;
-  waterMask?: Uint8Array | null;
-}
-
 /**
- * Builds a high-res Float32 RGBA ocean height & coastline lookup texture from loaded chunks.
- * R = terrain elevation (m, with vector ocean guidance where DEM is clipped/flat at 0m),
- * G = shoreProximity (1 at coast -> 0 deep offshore),
- * B = OpenFreeMap vector ocean / sea-level harbor polygon coverage (0..1),
- * A = hasData (1 inside loaded chunks, 0 outside).
+ * Updates the high-res Float32 RGBA ocean height & coastline lookup texture from loaded chunks.
+ * Delegates to pure `computeOceanDataBuffer` using smooth bilinear/EDF shoreline distance.
  */
 export function updateOceanDataTexture(
   tex: THREE.DataTexture,
@@ -1358,141 +1348,8 @@ export function updateOceanDataTexture(
   cs: number
 ): void {
   const size = tex.image.width;
-  const n = size * size;
   const data = tex.image.data as Float32Array;
-  const isLand = new Uint8Array(n);
-  const demSeaGrid = new Uint8Array(n);
-  const distToLand = new Uint16Array(n);
-  const spanX = Math.max(1, bounds.maxX - bounds.minX);
-  const spanZ = Math.max(1, bounds.maxZ - bounds.minZ);
-  const cellM = Math.max(spanX, spanZ) / size;
-
-  // Default to deep open ocean outside loaded chunk rectangles
-  for (let k = 0; k < n; k++) {
-    const k4 = k * 4;
-    data[k4] = -18.0;
-    data[k4 + 1] = 0.0;
-    data[k4 + 2] = 0.0;
-    data[k4 + 3] = 0.0;
-    distToLand[k] = 60000;
-  }
-
-  // Fill loaded chunks directly without per-pixel hash lookups
-  for (let ci = 0; ci < chunks.length; ci++) {
-    const c = chunks[ci];
-    const cox = (c.x - tx0) * cs;
-    const coz = (c.y - ty0) * cs;
-    if (cox + cs <= bounds.minX || cox >= bounds.maxX || coz + cs <= bounds.minZ || coz >= bounds.maxZ) {
-      continue;
-    }
-
-    const txStart = Math.max(0, Math.floor(((cox - bounds.minX) / spanX) * size - 0.5));
-    const txEnd = Math.min(size - 1, Math.ceil(((cox + cs - bounds.minX) / spanX) * size - 0.5));
-    const tzStart = Math.max(0, Math.floor(((coz - bounds.minZ) / spanZ) * size - 0.5));
-    const tzEnd = Math.min(size - 1, Math.ceil(((coz + cs - bounds.minZ) / spanZ) * size - 0.5));
-
-    for (let ty = tzStart; ty <= tzEnd; ty++) {
-      const wz = bounds.minZ + ((ty + 0.5) / size) * spanZ;
-      const v = clamp((wz - coz) / cs, 0, 1);
-      const dv = v * (TILE_RES - 1);
-      const dRow = Math.round(dv) * TILE_RES;
-      const mv = v * (MASK_SIZE - 1);
-      const mv0 = Math.min(MASK_SIZE - 1, mv | 0);
-      const mv1 = Math.min(MASK_SIZE - 1, mv0 + 1);
-      const mfy = mv - mv0;
-
-      for (let tx = txStart; tx <= txEnd; tx++) {
-        const wx = bounds.minX + ((tx + 0.5) / size) * spanX;
-        const u = clamp((wx - cox) / cs, 0, 1);
-        const du = u * (TILE_RES - 1);
-
-        const h = bicubicH(c.H, du, dv);
-        const demIdx = dRow + Math.round(du);
-        const isDemSea = c.demWater ? c.demWater[demIdx] === DemWaterType.CoastalSea : h <= 0.25 && h >= -15;
-
-        const mu = u * (MASK_SIZE - 1);
-        const mu0 = Math.min(MASK_SIZE - 1, mu | 0);
-        const mu1 = Math.min(MASK_SIZE - 1, mu0 + 1);
-        const mfx = mu - mu0;
-
-        let oceanPoly = 0;
-        if (c.oceanMask) {
-          const o00 = c.oceanMask[mv0 * MASK_SIZE + mu0];
-          const o10 = c.oceanMask[mv0 * MASK_SIZE + mu1];
-          const o01 = c.oceanMask[mv1 * MASK_SIZE + mu0];
-          const o11 = c.oceanMask[mv1 * MASK_SIZE + mu1];
-          oceanPoly =
-            (o00 * (1 - mfx) + o10 * mfx) * (1 - mfy) +
-            (o01 * (1 - mfx) + o11 * mfx) * mfy;
-        }
-
-        let waterPoly = 0;
-        if (c.waterMask) {
-          const w00 = c.waterMask[mv0 * MASK_SIZE + mu0];
-          const w10 = c.waterMask[mv0 * MASK_SIZE + mu1];
-          const w01 = c.waterMask[mv1 * MASK_SIZE + mu0];
-          const w11 = c.waterMask[mv1 * MASK_SIZE + mu1];
-          waterPoly =
-            (w00 * (1 - mfx) + w10 * mfx) * (1 - mfy) +
-            (w01 * (1 - mfx) + w11 * mfx) * mfy;
-        }
-
-        const isSeaLevelHarbor = waterPoly >= 0.5 && h <= 0.48 && h >= -15;
-        const effectiveOceanPoly = Math.max(oceanPoly, isSeaLevelHarbor ? waterPoly : 0);
-        const land = effectiveOceanPoly < 0.5 && !isDemSea && h > 0.14 ? 1 : 0;
-        const k = ty * size + tx;
-        const k4 = k * 4;
-        data[k4] = h;
-        data[k4 + 2] = effectiveOceanPoly;
-        data[k4 + 3] = 1.0;
-        demSeaGrid[k] = isDemSea ? 1 : 0;
-        isLand[k] = land;
-        distToLand[k] = land ? 0 : 60000;
-      }
-    }
-  }
-
-  // Two-pass chamfer distance transform to measure offshore distance from nearest land pixel
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const k = y * size + x;
-      let d = distToLand[k];
-      if (x > 0) d = Math.min(d, distToLand[k - 1] + 2);
-      if (y > 0) d = Math.min(d, distToLand[k - size] + 2);
-      if (x > 0 && y > 0) d = Math.min(d, distToLand[k - size - 1] + 3);
-      if (x + 1 < size && y > 0) d = Math.min(d, distToLand[k - size + 1] + 3);
-      distToLand[k] = d;
-    }
-  }
-  for (let y = size - 1; y >= 0; y--) {
-    for (let x = size - 1; x >= 0; x--) {
-      const k = y * size + x;
-      let d = distToLand[k];
-      if (x + 1 < size) d = Math.min(d, distToLand[k + 1] + 2);
-      if (y + 1 < size) d = Math.min(d, distToLand[k + size] + 2);
-      if (x + 1 < size && y + 1 < size) d = Math.min(d, distToLand[k + size + 1] + 3);
-      if (x > 0 && y + 1 < size) d = Math.min(d, distToLand[k + size - 1] + 3);
-      distToLand[k] = d;
-    }
-  }
-
-  // Apply realistic coastal-to-deep bathymetry where Terrarium clips open ocean to flat 0.0m
-  const maxShoreDistM = 480;
-  for (let k = 0; k < n; k++) {
-    const distM = distToLand[k] * 0.5 * cellM;
-    const k4 = k * 4;
-    data[k4 + 1] = clamp(1 - distM / maxShoreDistM, 0, 1);
-    if (data[k4 + 3] > 0.5) {
-      const oceanPoly = data[k4 + 2];
-      const h = data[k4];
-      const polyWeight = clamp((oceanPoly - 0.35) / 0.45, 0, 1);
-      if ((polyWeight > 0 || demSeaGrid[k]) && h <= 0.48 && h >= -1.0) {
-        const bathyDepth = clamp(0.22 + distM * 0.055, 0.22, 22.0);
-        const guideWeight = demSeaGrid[k] ? Math.max(polyWeight, 0.85) : polyWeight;
-        data[k4] = Math.min(h, -bathyDepth * guideWeight);
-      }
-    }
-  }
+  computeOceanDataBuffer(bounds, chunks, tx0, ty0, cs, size, data);
   tex.needsUpdate = true;
 }
 
@@ -1759,7 +1616,7 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
         float distCam = length(wp4.xz - cameraPosition.xz);
         float windFactor = clamp(uWindSpeed / 12.0, 0.2, 2.2);
         float depthApprox = max(0.0, -terrH);
-        float deepEnough = smoothstep(0.65, 3.6, max(depthApprox, (1.0 - shoreProx) * 3.6));
+        float deepEnough = smoothstep(0.70, 3.8, depthApprox) * (1.0 - smoothstep(0.55, 0.90, shoreProx));
         float waveAtten = deepEnough * (1.0 - smoothstep(2500.0, 14000.0, distCam));
 
         // Layered offshore swell displacement (settles smoothly to 0.0m right at shoreline; troughs stay >= 0.0m)
@@ -1885,22 +1742,25 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
       void main() {
         float terrElevM = -18.0;
         float shoreProx = 0.0;
-        float oceanPoly = 0.0;
+        float shoreCov = 0.0;
         float hasData = 0.0;
         if (uOceanHasMask > 0.5 && vOceanDataUv.x >= 0.0 && vOceanDataUv.x <= 1.0 && vOceanDataUv.y >= 0.0 && vOceanDataUv.y <= 1.0) {
           vec4 dSample = uShaderQuality > 0.5 ? sampleOceanBicubic(vOceanDataUv) : sampleOceanBilinear(vOceanDataUv);
           terrElevM = dSample.r;
           shoreProx = dSample.g;
-          oceanPoly = dSample.b;
+          shoreCov = dSample.b;
           hasData = dSample.a;
         }
 
+        // Smooth shoreline edge coverage aligned with ground water SDF (prevents stair steps and pier/island halos)
+        float edgeMask = hasData > 0.5 ? smoothstep(0.47, 0.59, shoreCov) : 1.0;
+
         // Per-pixel bathymetric water depth (positive underwater, negative on dry land)
         float waterDepth = -terrElevM;
-        float flatCoastAssist = smoothstep(0.45, 0.85, oceanPoly) * (1.0 - smoothstep(0.05, 0.55, terrElevM));
+        float flatCoastAssist = smoothstep(0.50, 0.78, shoreCov) * (1.0 - smoothstep(0.0, 0.28, terrElevM));
         waterDepth = max(waterDepth, flatCoastAssist * 0.16);
 
-        if (hasData > 0.5 && waterDepth <= -0.02) discard;
+        if (hasData > 0.5 && (edgeMask <= 0.004 || waterDepth <= -0.02)) discard;
 
         float distCam = length(vOceanWP - cameraPosition);
         float zoomS = max(1.0, uZoomScale);
@@ -1960,23 +1820,23 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
           col += uMoonLightColor * moonSpec * (0.3 + fresnel) * uMoonLightFactor * cloudShadow * 0.95;
         }
 
-        // Breaking surf foam strictly inside shallow shoreline depth band [0.01m .. 1.05m]
+        // Breaking surf foam cleanly inside shallow water zone (never extending outside water's smooth edge)
         float foamDistFade = 1.0 - smoothstep(280.0 * zoomS, 1050.0 * zoomS, distCam);
         float foamDepthBand = hasData > 0.5
-          ? (1.0 - smoothstep(0.02, 1.05, max(0.0, waterDepth))) * smoothstep(-0.01, 0.08, waterDepth)
+          ? (1.0 - smoothstep(0.08, 1.15, max(0.0, waterDepth))) * smoothstep(0.06, 0.24, waterDepth) * smoothstep(0.52, 0.72, shoreCov)
           : 0.0;
         float surfWave = 0.5 + 0.5 * sin(waterDepth * 7.2 - uTime * 1.85 + foamNoise * 4.8);
         float foamAmt = foamDepthBand * foamDistFade * smoothstep(0.32, 0.82, surfWave * 0.58 + foamNoise * 0.52);
         vec3 foamCol = mix(vec3(0.18, 0.22, 0.28), vec3(0.90, 0.95, 0.98), dayLight) * mix(0.55, 1.0, cloudShadow);
-        col = mix(col, foamCol, clamp(foamAmt * 0.80, 0.0, 0.80));
+        col = mix(col, foamCol, clamp(foamAmt * 0.78, 0.0, 0.78));
 
         // Exponential distance fog matching terrain/sky
         float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDist * vFogDist);
         col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
-        // Smooth sub-pixel depth fade right at water's edge
-        float shoreAlpha = hasData > 0.5 ? smoothstep(-0.02, 0.28, waterDepth) : 1.0;
-        float finalAlpha = clamp(max(shoreAlpha, foamAmt * 0.72 * smoothstep(-0.01, 0.08, waterDepth)), 0.0, 1.0);
+        // Smooth edge alpha (strictly confined inside edgeMask so piers & islands never get ghost outlines)
+        float shoreAlpha = hasData > 0.5 ? edgeMask * smoothstep(-0.01, 0.30, waterDepth) : 1.0;
+        float finalAlpha = clamp(shoreAlpha, 0.0, 1.0);
         gl_FragColor = vec4(col, finalAlpha);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
