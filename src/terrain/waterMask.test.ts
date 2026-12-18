@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { BiomeCell } from './vegetationRules';
 import {
+  buildSmoothWaterTextureData,
   buildWaterBandMask,
+  computeExactEuclideanDistanceSq,
+  detectWaterFallbackMask,
   isFlatPlateauAdjacentToWater,
   rasterizeVectorWaterTiles,
   WaterBandCell,
@@ -195,4 +198,198 @@ test('updateOceanDataTexture populates Float32 RGBA texels with vector ocean 0m 
   assert.equal(buf[landIdx + 3], 1);
 
   tex.dispose();
+});
+
+test('updateOceanDataTexture treats sea-level harbor waterMask as ocean while keeping elevated inland lakes separate', () => {
+  const TEX_SIZE = 32;
+  const buf = new Float32Array(TEX_SIZE * TEX_SIZE * 4);
+  const tex = new THREE.DataTexture(buf, TEX_SIZE, TEX_SIZE, THREE.RGBAFormat, THREE.FloatType);
+
+  const H = new Float32Array(TILE_RES * TILE_RES);
+  const waterMask = new Uint8Array(512 * 512);
+  // Left quarter: sea-level harbor (h = 0.2m, waterMask=1); right quarter: flat elevated mountain lake (h = 120m, waterMask=1)
+  for (let z = 0; z < TILE_RES; z++) {
+    for (let x = 0; x < TILE_RES; x++) {
+      if (x < 96) H[z * TILE_RES + x] = 0.2;
+      else if (x < 176) H[z * TILE_RES + x] = 25 + (x - 96) * 1.2;
+      else H[z * TILE_RES + x] = 120.0;
+    }
+  }
+  for (let z = 0; z < 512; z++) {
+    for (let x = 0; x < 512; x++) {
+      if (x < 180 || x > 360) waterMask[z * 512 + x] = 1;
+    }
+  }
+
+  updateOceanDataTexture(
+    tex,
+    { minX: 0, minZ: 0, maxX: 1000, maxZ: 1000 },
+    [{ x: 0, y: 0, H, waterMask }],
+    0,
+    0,
+    1000
+  );
+
+  // Sea-level harbor texel becomes carved sea-level ocean
+  const harborIdx = (16 * TEX_SIZE + 4) * 4;
+  assert.ok(buf[harborIdx] < -1.0, `Expected negative ocean depth in sea-level harbor, got ${buf[harborIdx]}`);
+  assert.equal(buf[harborIdx + 2], 1, 'Expected oceanPoly=1 in sea-level harbor');
+
+  // Elevated 120m inland lake stays dry to the ocean clipmap (rendered by lake mesh + terrain water shader)
+  const lakeIdx = (16 * TEX_SIZE + 28) * 4;
+  assert.ok(buf[lakeIdx] > 100, `Expected 120m elevation preserved for inland lake, got ${buf[lakeIdx]}`);
+  assert.equal(buf[lakeIdx + 2], 0, 'Elevated inland lake must not be marked oceanPoly=1');
+
+  tex.dispose();
+});
+
+test('detectWaterFallbackMask combines seed water, shore-gap flood fill, and flat color/murky fallback while rejecting hills and clouds', () => {
+  const size = 64;
+  const hSize = 64;
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  const heights = new Float32Array(hSize * hSize);
+  const seedWater = new Uint8Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const k = y * size + x;
+      const k4 = k * 4;
+
+      // Default: textured green hillside with > 3m slope variation
+      heights[k] = 20 + x * 0.4 + y * 0.25;
+      rgba[k4] = 70 + ((x * 17 + y * 13) % 24);
+      rgba[k4 + 1] = 115 + ((x * 11 + y * 19) % 26);
+      rgba[k4 + 2] = 52;
+      rgba[k4 + 3] = 255;
+
+      // Region 1 (x=2..13, y=4..18): seeded harbor water (x<=10) + unseeded 2px water offset seam (x=11..12) + flat shore edge (x=13)
+      if (x >= 2 && x <= 13 && y >= 4 && y <= 18) {
+        heights[k] = 0.0;
+        if (x <= 12) {
+          rgba[k4] = 24;
+          rgba[k4 + 1] = 68;
+          rgba[k4 + 2] = 96;
+          if (x <= 10) seedWater[k] = 1;
+        }
+      }
+
+      // Region 2 (x=24..36, y=10..24): unmapped flat murky inland pond at h=140m
+      if (x >= 24 && x <= 36 && y >= 10 && y <= 24) {
+        heights[k] = 140.0;
+        rgba[k4] = 42;
+        rgba[k4 + 1] = 54;
+        rgba[k4 + 2] = 56;
+      }
+
+      // Region 3 (x=42..54, y=36..48): bright white cloud on flat plateau at 250m (must NOT become water)
+      if (x >= 42 && x <= 54 && y >= 36 && y <= 48) {
+        heights[k] = 250.0;
+        rgba[k4] = 238;
+        rgba[k4 + 1] = 240;
+        rgba[k4 + 2] = 244;
+      }
+
+      // Region 4 (x=40..50, y=6..14): blue painted roof on steep sloped hill (must NOT become water)
+      if (x >= 40 && x <= 50 && y >= 6 && y <= 14) {
+        heights[k] = 50 + (x - 40) * 3.0;
+        rgba[k4] = 40;
+        rgba[k4 + 1] = 75;
+        rgba[k4 + 2] = 145;
+      }
+    }
+  }
+
+  const res = detectWaterFallbackMask({
+    rgba,
+    rgbaSize: size,
+    size,
+    heights,
+    heightSize: hSize,
+    chunkSizeM: 1280,
+    seedWater,
+  });
+
+  assert.equal(res.waterMask[10 * size + 6], 1, 'Seeded harbor water must stay water');
+  assert.equal(res.waterMask[10 * size + 12], 1, 'Flat adjacent shore-gap water must be sealed by flood fill');
+  assert.equal(res.waterMask[16 * size + 30], 1, 'Flat unmapped murky pond must be caught by fallback');
+  assert.equal(res.waterMask[42 * size + 48], 0, 'Bright white cloud must not be flagged as water');
+  assert.equal(res.waterMask[10 * size + 45], 0, 'Sloped hillside blue feature must not be flagged as water');
+  assert.equal(res.waterMask[56 * size + 10], 0, 'Sloped green forest must stay land');
+  assert.ok(res.fallbackPixelCount > 0);
+});
+
+test('computeExactEuclideanDistanceSq computes exact 2D squared distances', () => {
+  const size = 9;
+  const isZero = new Uint8Array(size * size);
+  isZero[4 * size + 4] = 1; // Center zero cell at (4,4)
+
+  const dSq = computeExactEuclideanDistanceSq(isZero, size);
+  assert.equal(dSq[4 * size + 4], 0);
+  assert.equal(dSq[4 * size + 7], 9); // |7-4|^2 = 9
+  assert.equal(dSq[1 * size + 0], 3 * 3 + 4 * 4); // (0,1) -> (4,4) = 25
+});
+
+test('buildSmoothWaterTextureData handles fast paths, shoreline SDF/depth ramp, and seamless neighbor padding', () => {
+  const size = 32;
+  const dryRes = buildSmoothWaterTextureData({
+    waterMask: new Uint8Array(size * size),
+    size,
+    chunkSizeM: 640,
+  });
+  assert.equal(dryRes.hasWater, false);
+  assert.equal(dryRes.allWater, false);
+  assert.equal(dryRes.rgba[0], 0);
+
+  const fullRes = buildSmoothWaterTextureData({
+    waterMask: new Uint8Array(size * size).fill(1),
+    size,
+    chunkSizeM: 640,
+  });
+  assert.equal(fullRes.hasWater, true);
+  assert.equal(fullRes.allWater, true);
+  assert.equal(fullRes.rgba[0], 255);
+  assert.equal(fullRes.rgba[1], 255);
+
+  // Neighbor-padded lake crossing boundary between Left chunk (water on right half) and Right chunk (water on left half)
+  const pad = 16;
+  const pSize = size + 2 * pad;
+  const fullWorld = (wx: number) => (wx >= 16 && wx < 48 ? 1 : 0);
+
+  const buildPaddedForOffset = (x0: number) => {
+    const mask = new Uint8Array(size * size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) mask[y * size + x] = fullWorld(x0 + x);
+    }
+    const padded = new Uint8Array(pSize * pSize);
+    for (let py = 0; py < pSize; py++) {
+      for (let px = 0; px < pSize; px++) padded[py * pSize + px] = fullWorld(x0 + px - pad);
+    }
+    return buildSmoothWaterTextureData({
+      waterMask: mask,
+      size,
+      paddedWater: padded,
+      pad,
+      chunkSizeM: 640,
+    });
+  };
+
+  const leftTex = buildPaddedForOffset(0);
+  const rightTex = buildPaddedForOffset(size);
+
+  // Deep interior of lake at shared seam (left edge x=31, right edge x=0): both are equally deep inside water (no chunk edge artifact)
+  const leftSeamIdx = (16 * size + (size - 1)) * 4;
+  const rightSeamIdx = (16 * size + 0) * 4;
+  assert.ok(leftTex.rgba[leftSeamIdx] >= 245 && rightTex.rgba[rightSeamIdx] >= 245);
+  assert.ok(
+    Math.abs(leftTex.rgba[leftSeamIdx + 1] - rightTex.rgba[rightSeamIdx + 1]) <= 6,
+    `Expected seamless depth gradient across boundary: left=${leftTex.rgba[leftSeamIdx + 1]}, right=${rightTex.rgba[rightSeamIdx + 1]}`
+  );
+
+  // Monotonically increases from shoreline into lake center (x=15 land < x=16 water < x=24 center)
+  const landR = leftTex.rgba[(16 * size + 14) * 4];
+  const shoreR = leftTex.rgba[(16 * size + 16) * 4];
+  const deepG = leftTex.rgba[(16 * size + 30) * 4 + 1];
+  const shallowG = leftTex.rgba[(16 * size + 16) * 4 + 1];
+  assert.ok(landR < 128 && shoreR >= 128);
+  assert.ok(deepG > shallowG, 'Offshore depth G channel must increase away from shore');
 });

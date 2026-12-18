@@ -1339,13 +1339,14 @@ export interface OceanDataChunkInput {
   H: Float32Array;
   demWater?: Uint8Array | null;
   oceanMask?: Uint8Array | null;
+  waterMask?: Uint8Array | null;
 }
 
 /**
  * Builds a high-res Float32 RGBA ocean height & coastline lookup texture from loaded chunks.
  * R = terrain elevation (m, with vector ocean guidance where DEM is clipped/flat at 0m),
  * G = shoreProximity (1 at coast -> 0 deep offshore),
- * B = OpenFreeMap vector ocean polygon coverage (0..1),
+ * B = OpenFreeMap vector ocean / sea-level harbor polygon coverage (0..1),
  * A = hasData (1 inside loaded chunks, 0 outside).
  */
 export function updateOceanDataTexture(
@@ -1409,12 +1410,13 @@ export function updateOceanDataTexture(
         const demIdx = dRow + Math.round(du);
         const isDemSea = c.demWater ? c.demWater[demIdx] === DemWaterType.CoastalSea : h <= 0.25 && h >= -15;
 
+        const mu = u * (MASK_SIZE - 1);
+        const mu0 = Math.min(MASK_SIZE - 1, mu | 0);
+        const mu1 = Math.min(MASK_SIZE - 1, mu0 + 1);
+        const mfx = mu - mu0;
+
         let oceanPoly = 0;
         if (c.oceanMask) {
-          const mu = u * (MASK_SIZE - 1);
-          const mu0 = Math.min(MASK_SIZE - 1, mu | 0);
-          const mu1 = Math.min(MASK_SIZE - 1, mu0 + 1);
-          const mfx = mu - mu0;
           const o00 = c.oceanMask[mv0 * MASK_SIZE + mu0];
           const o10 = c.oceanMask[mv0 * MASK_SIZE + mu1];
           const o01 = c.oceanMask[mv1 * MASK_SIZE + mu0];
@@ -1424,11 +1426,24 @@ export function updateOceanDataTexture(
             (o01 * (1 - mfx) + o11 * mfx) * mfy;
         }
 
-        const land = oceanPoly < 0.5 && !isDemSea && h > 0.14 ? 1 : 0;
+        let waterPoly = 0;
+        if (c.waterMask) {
+          const w00 = c.waterMask[mv0 * MASK_SIZE + mu0];
+          const w10 = c.waterMask[mv0 * MASK_SIZE + mu1];
+          const w01 = c.waterMask[mv1 * MASK_SIZE + mu0];
+          const w11 = c.waterMask[mv1 * MASK_SIZE + mu1];
+          waterPoly =
+            (w00 * (1 - mfx) + w10 * mfx) * (1 - mfy) +
+            (w01 * (1 - mfx) + w11 * mfx) * mfy;
+        }
+
+        const isSeaLevelHarbor = waterPoly >= 0.5 && h <= 0.48 && h >= -15;
+        const effectiveOceanPoly = Math.max(oceanPoly, isSeaLevelHarbor ? waterPoly : 0);
+        const land = effectiveOceanPoly < 0.5 && !isDemSea && h > 0.14 ? 1 : 0;
         const k = ty * size + tx;
         const k4 = k * 4;
         data[k4] = h;
-        data[k4 + 2] = oceanPoly;
+        data[k4 + 2] = effectiveOceanPoly;
         data[k4 + 3] = 1.0;
         demSeaGrid[k] = isDemSea ? 1 : 0;
         isLand[k] = land;

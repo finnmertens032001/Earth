@@ -72,6 +72,7 @@ function TerrainExplorerApp() {
   const [coordError, setCoordError] = useState<string | null>(null);
   const [drawDist, setDrawDist] = useState(4);
   const [osmEnabled, setOsmEnabled] = useState(true);
+  const [naturalGround, setNaturalGround] = useState(true);
   const [qualityPreset, setQualityPreset] = useState<QualityPresetId>('balanced');
   const [shadowsEnabled, setShadowsEnabled] = useState(QUALITY_PRESETS.balanced.shadowsEnabled);
   const [renderScale, setRenderScale] = useState(QUALITY_PRESETS.balanced.renderScale);
@@ -111,6 +112,7 @@ function TerrainExplorerApp() {
         coords: '46.6535098, 25.0293113',
         drawDist: 4,
         osmEnabled: true,
+        naturalGround: true,
         renderScale: QUALITY_PRESETS.balanced.renderScale,
         reliefBoost: 0,
         canyonCarve: 40,
@@ -197,6 +199,7 @@ function TerrainExplorerApp() {
         reliefBoost={reliefBoost}
         canyonCarve={canyonCarve}
         osmEnabled={osmEnabled}
+        naturalGround={naturalGround}
         timeHours={activeTimeHours}
         dateIso={activeDateIso}
         clockMode={clockMode}
@@ -244,6 +247,10 @@ function TerrainExplorerApp() {
         onOsmToggle={(val) => {
           setOsmEnabled(val);
           engineRef.current?.setOsmEnabled(val);
+        }}
+        onNaturalGroundToggle={(val) => {
+          setNaturalGround(val);
+          engineRef.current?.setNaturalGround(val);
         }}
         onTimeHoursChange={(hours) => {
           if (clockMode === 'realtime') setClockMode('custom');

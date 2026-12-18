@@ -95,6 +95,7 @@ interface ControlsOverlayProps {
   reliefBoost: number;
   canyonCarve: number;
   osmEnabled: boolean;
+  naturalGround?: boolean;
   timeHours: number;
   dateIso: string;
   clockMode: SkyClockMode;
@@ -125,6 +126,7 @@ interface ControlsOverlayProps {
   onCanyonCarveChange: (val: number) => void;
   onCanyonCommit: () => void;
   onOsmToggle: (val: boolean) => void;
+  onNaturalGroundToggle?: (val: boolean) => void;
   onTimeHoursChange: (hours: number) => void;
   onTimePresetChange: (preset: TimePresetId) => void;
   onDateIsoChange: (dateIso: string) => void;
@@ -162,6 +164,7 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   reliefBoost,
   canyonCarve,
   osmEnabled,
+  naturalGround = true,
   timeHours,
   dateIso,
   clockMode,
@@ -192,6 +195,7 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   onCanyonCarveChange,
   onCanyonCommit,
   onOsmToggle,
+  onNaturalGroundToggle,
   onTimeHoursChange,
   onTimePresetChange,
   onDateIsoChange,
@@ -571,6 +575,17 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                           className="h-3.5 w-3.5 rounded accent-emerald-500"
                         />
                         <span>Terrain & Tree Shadows</span>
+                      </label>
+
+                      <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                        <input
+                          id="natural-ground-toggle"
+                          type="checkbox"
+                          checked={naturalGround}
+                          onChange={(e) => onNaturalGroundToggle?.(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded accent-emerald-500"
+                        />
+                        <span>Natural ground</span>
                       </label>
 
                       <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">

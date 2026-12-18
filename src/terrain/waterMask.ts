@@ -1,3 +1,4 @@
+import { clamp } from './math';
 import { BiomeCell, MASK_SIZE } from './vegetationRules';
 import {
   decodeWaterTileFromPbf,
@@ -613,5 +614,588 @@ export function isFlatPlateauAdjacentToWater(
     }
   }
   return false;
+}
+
+export const WATER_TEXTURE_PAD = 48;
+export const WATER_MAX_SHORE_DIST_M = 225;
+export const WATER_SDF_HALF_BAND_M = 16;
+
+export interface WaterFallbackInput {
+  rgba: Uint8ClampedArray;
+  rgbaSize?: number;
+  size?: number;
+  heights?: Float32Array | null;
+  heightSize?: number;
+  chunkSizeM: number;
+  /** Optional known seed water grid (`size * size`, non-zero = water from vector tiles, ocean mask, DEM water, OSM). */
+  seedWater?: Uint8Array | null;
+  outWater?: Uint8Array;
+}
+
+export interface WaterFallbackResult {
+  waterMask: Uint8Array;
+  waterPixelCount: number;
+  fallbackPixelCount: number;
+}
+
+/**
+ * Computes a robust binary water mask (`0` = land, `1` = water) from the union of:
+ *   1) `seedWater` (vector water polygons/waterways, ocean mask, DEM sea/lakes, OSM water)
+ *   2) Elevation-gated shoreline flood-fill from `seedWater` into adjacent flat non-vegetated water edges
+ *   3) Color + DEM flatness fallback catching unmapped lakes, ponds, harbors, bays, and slow rivers
+ *      while rejecting sloped terrain, noisy city blocks, and small isolated roof/shadow specks.
+ */
+export function detectWaterFallbackMask(input: WaterFallbackInput): WaterFallbackResult {
+  const size = input.size ?? MASK_SIZE;
+  const rgbaSize = input.rgbaSize ?? size;
+  const n = size * size;
+  const out = input.outWater && input.outWater.length === n ? input.outWater : new Uint8Array(n);
+  out.fill(0);
+
+  const seed = input.seedWater;
+  let waterPixelCount = 0;
+  if (seed) {
+    for (let k = 0; k < n; k++) {
+      if (seed[k] > 0) {
+        out[k] = 1;
+        waterPixelCount++;
+      }
+    }
+  }
+
+  // Precompute DEM elevation and local 3x3 height range mapped onto the mask grid
+  const heights = input.heights;
+  const hSize = input.heightSize ?? 256;
+  const hasHeights = Boolean(heights && heights.length >= hSize * hSize);
+  let altArr: Float32Array | null = null;
+  let hRangeArr: Float32Array | null = null;
+
+  if (hasHeights && heights) {
+    const hn = hSize * hSize;
+    const rawRange = new Float32Array(hn);
+    for (let y = 0; y < hSize; y++) {
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y < hSize - 1 ? y + 1 : hSize - 1;
+      for (let x = 0; x < hSize; x++) {
+        const x0 = x > 0 ? x - 1 : 0;
+        const x1 = x < hSize - 1 ? x + 1 : hSize - 1;
+        const center = heights[y * hSize + x];
+        let minH = center;
+        let maxH = center;
+        for (let ny = y0; ny <= y1; ny++) {
+          const row = ny * hSize;
+          for (let nx = x0; nx <= x1; nx++) {
+            const nh = heights[row + nx];
+            if (nh < minH) minH = nh;
+            if (nh > maxH) maxH = nh;
+          }
+        }
+        rawRange[y * hSize + x] = maxH - minH;
+      }
+    }
+
+    altArr = new Float32Array(n);
+    hRangeArr = new Float32Array(n);
+    const hScale = size > 1 ? (hSize - 1) / (size - 1) : 0;
+    for (let y = 0; y < size; y++) {
+      const hy = clamp(y * hScale, 0, hSize - 1);
+      const hy0 = hy | 0;
+      const hy1 = Math.min(hSize - 1, hy0 + 1);
+      const fy = hy - hy0;
+      const row = y * size;
+      for (let x = 0; x < size; x++) {
+        const hx = clamp(x * hScale, 0, hSize - 1);
+        const hx0 = hx | 0;
+        const hx1 = Math.min(hSize - 1, hx0 + 1);
+        const fx = hx - hx0;
+        const i00 = hy0 * hSize + hx0;
+        const i10 = hy0 * hSize + hx1;
+        const i01 = hy1 * hSize + hx0;
+        const i11 = hy1 * hSize + hx1;
+        const w00 = (1 - fx) * (1 - fy);
+        const w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy;
+        const w11 = fx * fy;
+        altArr[row + x] = heights[i00] * w00 + heights[i10] * w10 + heights[i01] * w01 + heights[i11] * w11;
+        let hR = w00 > 0.15 ? rawRange[i00] : 0;
+        if (w10 > 0.15 && rawRange[i10] > hR) hR = rawRange[i10];
+        if (w01 > 0.15 && rawRange[i01] > hR) hR = rawRange[i01];
+        if (w11 > 0.15 && rawRange[i11] > hR) hR = rawRange[i11];
+        hRangeArr[row + x] = hR;
+      }
+    }
+  }
+
+  // Extract RGB / luminance / chroma / greenExcess on the mask grid
+  const rArr = new Uint8Array(n);
+  const gArr = new Uint8Array(n);
+  const bArr = new Uint8Array(n);
+  const lumArr = new Float32Array(n);
+  const chromaArr = new Float32Array(n);
+  const imgScale = rgbaSize / size;
+
+  for (let y = 0; y < size; y++) {
+    const sy = Math.min(rgbaSize - 1, Math.floor((y + 0.5) * imgScale));
+    const sRow = sy * rgbaSize;
+    const row = y * size;
+    for (let x = 0; x < size; x++) {
+      const sx = Math.min(rgbaSize - 1, Math.floor((x + 0.5) * imgScale));
+      const s4 = (sRow + sx) * 4;
+      const r = input.rgba[s4];
+      const g = input.rgba[s4 + 1];
+      const b = input.rgba[s4 + 2];
+      const k = row + x;
+      rArr[k] = r;
+      gArr[k] = g;
+      bArr[k] = b;
+      lumArr[k] = 0.299 * r + 0.587 * g + 0.114 * b;
+      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+      chromaArr[k] = maxC - minC;
+    }
+  }
+
+  // Local 3x3 texture smoothness & color classification
+  // 0 = land, 1 = strong blue/teal candidate, 2 = smooth dark/murky candidate
+  const cand = new Uint8Array(n);
+  const localContrast = new Float32Array(n);
+
+  for (let y = 0; y < size; y++) {
+    const y0 = y > 0 ? y - 1 : 0;
+    const y1 = y < size - 1 ? y + 1 : size - 1;
+    const row = y * size;
+
+    for (let x = 0; x < size; x++) {
+      const k = row + x;
+      const l = lumArr[k];
+      const chroma = chromaArr[k];
+      let minL = l;
+      let maxL = l;
+      let minC = chroma;
+      let maxC = chroma;
+      let flatCount = 0;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x < size - 1 ? x + 1 : size - 1;
+
+      for (let ny = y0; ny <= y1; ny++) {
+        const nRow = ny * size;
+        for (let nx = x0; nx <= x1; nx++) {
+          const nk = nRow + nx;
+          const nl = lumArr[nk];
+          const nc = chromaArr[nk];
+          if (nl < minL) minL = nl;
+          if (nl > maxL) maxL = nl;
+          if (nc < minC) minC = nc;
+          if (nc > maxC) maxC = nc;
+          if (Math.abs(nl - l) <= 7) flatCount++;
+        }
+      }
+
+      const contrast = maxL - minL;
+      const chromaContrast = maxC - minC;
+      localContrast[k] = contrast;
+      if (out[k]) continue;
+
+      // Reject clouds / snow / bright white roofs
+      if (l > 200 && chroma < 24) continue;
+
+      const hRange = hRangeArr ? hRangeArr[k] : 0;
+      const alt = altArr ? altArr[k] : 0;
+      const isCoastalLevel = Boolean(altArr) && alt <= 0.65 && alt >= -20 && hRange <= 1.65;
+      const isFlatDem = !hRangeArr || hRange <= 1.25 || isCoastalLevel;
+      if (!isFlatDem) continue;
+
+      const isVeryFlat = !hRangeArr || hRange <= 0.48;
+      const isLocallyFlat = contrast <= 8 || flatCount >= 5;
+      const isLowTexSmooth =
+        (contrast <= 8 && chromaContrast <= 7 && flatCount >= 5) ||
+        (contrast <= 5 && flatCount >= 6);
+
+      const r = rArr[k];
+      const g = gArr[k];
+      const b = bArr[k];
+      const greenExcess = g - Math.max(r, b);
+
+      const isBlueWater =
+        b > r + 6 &&
+        b >= g - 6 &&
+        l < 178 &&
+        (isLocallyFlat || b > r + 14);
+      const isTealWater =
+        b >= r + 12 &&
+        g >= r + 6 &&
+        l < 175 &&
+        isLocallyFlat &&
+        (isVeryFlat || isCoastalLevel);
+      const isDarkWater =
+        l < 46 &&
+        greenExcess < 5 &&
+        isLocallyFlat &&
+        (isVeryFlat || isCoastalLevel || b >= r - 2);
+      const isMurkyFlatWater =
+        (isVeryFlat || isCoastalLevel) &&
+        isLowTexSmooth &&
+        l >= 16 &&
+        l <= 118 &&
+        greenExcess < 6 &&
+        chroma <= 26 &&
+        (b >= r - 6 || r - b < 12);
+
+      if (isBlueWater || isTealWater) {
+        cand[k] = 1;
+      } else if (isDarkWater || isMurkyFlatWater) {
+        cand[k] = 2;
+      }
+    }
+  }
+
+  // Flood-fill short shore alignment gaps from seed water across matching flat non-vegetated water pixels
+  let fallbackPixelCount = 0;
+  if (waterPixelCount > 0) {
+    const queue = new Int32Array(n);
+    const seedDist = new Uint8Array(n);
+    const seedElev = new Float32Array(n);
+    let qHead = 0;
+    let qTail = 0;
+    const maxSealSteps = Math.max(4, Math.min(12, Math.round(size / 48)));
+
+    for (let k = 0; k < n; k++) {
+      if (out[k]) {
+        seedDist[k] = 0;
+        seedElev[k] = altArr ? altArr[k] : 0;
+        queue[qTail++] = k;
+      } else {
+        seedDist[k] = 255;
+      }
+    }
+
+    while (qHead < qTail) {
+      const k = queue[qHead++];
+      const d = seedDist[k];
+      if (d >= maxSealSteps) continue;
+      const nd = d + 1;
+      const sAlt = seedElev[k];
+      const x = k % size;
+      const y = (k / size) | 0;
+
+      const tryNeighbor = (nx: number, ny: number) => {
+        const nk = ny * size + nx;
+        if (out[nk] || seedDist[nk] <= nd) return;
+        const l = lumArr[nk];
+        const c = chromaArr[nk];
+        if (l > 175 || (l > 155 && c < 22)) return; // never expand into bright beaches/clouds/buildings
+        const r = rArr[nk];
+        const g = gArr[nk];
+        const b = bArr[nk];
+        const greenExcess = g - Math.max(r, b);
+        if (greenExcess >= 9 && localContrast[nk] >= 8) return; // keep lush bank vegetation dry
+
+        if (altArr && hRangeArr) {
+          const nAlt = altArr[nk];
+          if (hRangeArr[nk] > 0.75 || Math.abs(nAlt - sAlt) > 0.48) return;
+        }
+        // Only bridge if pixel has plausible water color/smoothness or is immediate 1-2px coast seam
+        if (cand[nk] === 0 && !(nd <= 2 && (b >= r - 6 || l < 96))) return;
+
+        seedDist[nk] = nd;
+        seedElev[nk] = sAlt;
+        out[nk] = 1;
+        waterPixelCount++;
+        fallbackPixelCount++;
+        queue[qTail++] = nk;
+      };
+
+      if (x > 0) tryNeighbor(x - 1, y);
+      if (x < size - 1) tryNeighbor(x + 1, y);
+      if (y > 0) tryNeighbor(x, y - 1);
+      if (y < size - 1) tryNeighbor(x, y + 1);
+    }
+  }
+
+  // Accept remaining color+flatness candidates that pass local neighborhood consistency
+  // (strong blue/teal >= 3 neighbors in 3x3; murky/dark component >= 6 connected pixels)
+  const strongAccepted = new Uint8Array(n);
+  for (let y = 0; y < size; y++) {
+    const y0 = y > 0 ? y - 1 : 0;
+    const y1 = y < size - 1 ? y + 1 : size - 1;
+    const row = y * size;
+    for (let x = 0; x < size; x++) {
+      const k = row + x;
+      if (out[k] || cand[k] !== 1) continue;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x < size - 1 ? x + 1 : size - 1;
+      let nbCount = 0;
+      for (let ny = y0; ny <= y1; ny++) {
+        const nRow = ny * size;
+        for (let nx = x0; nx <= x1; nx++) {
+          const nk = nRow + nx;
+          if (out[nk] || cand[nk] > 0) nbCount++;
+        }
+      }
+      if (nbCount >= 3) strongAccepted[k] = 1;
+    }
+  }
+  for (let k = 0; k < n; k++) {
+    if (strongAccepted[k]) {
+      out[k] = 1;
+      waterPixelCount++;
+      fallbackPixelCount++;
+    }
+  }
+
+  const visited = new Uint8Array(n);
+  const compQueue = new Int32Array(n);
+  const compCells: number[] = [];
+  const minDarkMurkyComponent = Math.max(4, Math.min(10, Math.round((size * size) / 32768) + 4));
+
+  for (let start = 0; start < n; start++) {
+    if (out[start] || cand[start] !== 2 || visited[start]) continue;
+    let qH = 0;
+    let qT = 0;
+    compCells.length = 0;
+    let touchesExistingWater = false;
+    visited[start] = 1;
+    compQueue[qT++] = start;
+
+    while (qH < qT) {
+      const idx = compQueue[qH++];
+      compCells.push(idx);
+      const x = idx % size;
+      const y = (idx / size) | 0;
+      const checkNb = (nx: number, ny: number) => {
+        const ni = ny * size + nx;
+        if (out[ni]) {
+          touchesExistingWater = true;
+          return;
+        }
+        if (!visited[ni] && cand[ni] > 0) {
+          visited[ni] = 1;
+          compQueue[qT++] = ni;
+        }
+      };
+      if (x > 0) checkNb(x - 1, y);
+      if (x < size - 1) checkNb(x + 1, y);
+      if (y > 0) checkNb(x, y - 1);
+      if (y < size - 1) checkNb(x, y + 1);
+    }
+
+    if (touchesExistingWater || compCells.length >= minDarkMurkyComponent) {
+      for (let i = 0; i < compCells.length; i++) {
+        const ci = compCells[i];
+        if (!out[ci]) {
+          out[ci] = 1;
+          waterPixelCount++;
+          fallbackPixelCount++;
+        }
+      }
+    }
+  }
+
+  return { waterMask: out, waterPixelCount, fallbackPixelCount };
+}
+
+const EDT_BIG = 1e9;
+const EDT_INF = 1e20;
+
+function edt1d(
+  f: Float32Array,
+  n: number,
+  v: Int32Array,
+  z: Float32Array,
+  out: Float32Array
+): void {
+  let k = 0;
+  v[0] = 0;
+  z[0] = -EDT_INF;
+  z[1] = EDT_INF;
+  for (let q = 1; q < n; q++) {
+    let s = 0;
+    while (true) {
+      const vk = v[k];
+      s = (f[q] + q * q - (f[vk] + vk * vk)) / (2 * q - 2 * vk);
+      if (s <= z[k]) {
+        k--;
+      } else {
+        break;
+      }
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = EDT_INF;
+  }
+  k = 0;
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1] < q) k++;
+    const dx = q - v[k];
+    out[q] = dx * dx + f[v[k]];
+  }
+}
+
+/**
+ * Exact 2D Euclidean Squared Distance Transform (Felzenszwalb & Huttenlocher, O(N)).
+ * Every index where `isZero[k] > 0` receives distance 0; all other cells receive exact squared
+ * Euclidean distance (in grid texels^2) to the nearest zero cell.
+ */
+export function computeExactEuclideanDistanceSq(isZero: Uint8Array, size: number): Float32Array {
+  const n = size * size;
+  const tmp = new Float32Array(n);
+  const distSq = new Float32Array(n);
+  const f = new Float32Array(size);
+  const colOut = new Float32Array(size);
+  const v = new Int32Array(size);
+  const z = new Float32Array(size + 1);
+
+  // Pass 1: along columns
+  for (let x = 0; x < size; x++) {
+    for (let y = 0; y < size; y++) {
+      f[y] = isZero[y * size + x] ? 0 : EDT_BIG;
+    }
+    edt1d(f, size, v, z, colOut);
+    for (let y = 0; y < size; y++) {
+      tmp[y * size + x] = colOut[y];
+    }
+  }
+
+  // Pass 2: along rows
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    for (let x = 0; x < size; x++) {
+      f[x] = tmp[row + x];
+    }
+    edt1d(f, size, v, z, colOut);
+    for (let x = 0; x < size; x++) {
+      distSq[row + x] = colOut[x];
+    }
+  }
+
+  return distSq;
+}
+
+export interface SmoothWaterTextureInput {
+  waterMask: Uint8Array;
+  size: number;
+  paddedWater?: Uint8Array;
+  pad?: number;
+  chunkSizeM: number;
+  out?: Uint8Array;
+}
+
+export interface SmoothWaterTextureResult {
+  rgba: Uint8Array;
+  hasWater: boolean;
+  allWater: boolean;
+}
+
+/**
+ * Generates a hardware-bilinear (`THREE.LinearFilter`) RGBA water lookup texture:
+ *   R = normalized smooth Signed Distance Field to shoreline (0.5 at exact edge; >0.5 water, <0.5 land)
+ *   G = perceptually scaled distance from shore inside water (sqrt(distM / 225m), 0 at shore -> 1 deep)
+ *   B = 0
+ *   A = 255
+ * Operating over a neighbor-padded grid (`paddedWater`) ensures shorelines & depth gradients match seamlessly across chunk edges.
+ */
+export function buildSmoothWaterTextureData(input: SmoothWaterTextureInput): SmoothWaterTextureResult {
+  const { size, chunkSizeM } = input;
+  const pad = input.paddedWater ? (input.pad ?? WATER_TEXTURE_PAD) : 0;
+  const gSize = input.paddedWater ? size + 2 * pad : size;
+  const gN = gSize * gSize;
+  const srcWater = input.paddedWater ?? input.waterMask;
+
+  const outLen = size * size * 4;
+  const out = input.out && input.out.length === outLen ? input.out : new Uint8Array(outLen);
+
+  let waterCount = 0;
+  for (let k = 0; k < gN; k++) {
+    if (srcWater[k] > 0) waterCount++;
+  }
+
+  if (waterCount === 0) {
+    for (let k4 = 0; k4 < outLen; k4 += 4) {
+      out[k4] = 0;
+      out[k4 + 1] = 0;
+      out[k4 + 2] = 0;
+      out[k4 + 3] = 255;
+    }
+    return { rgba: out, hasWater: false, allWater: false };
+  }
+
+  if (waterCount === gN) {
+    for (let k4 = 0; k4 < outLen; k4 += 4) {
+      out[k4] = 255;
+      out[k4 + 1] = 255;
+      out[k4 + 2] = 0;
+      out[k4 + 3] = 255;
+    }
+    return { rgba: out, hasWater: true, allWater: true };
+  }
+
+  const dryIsZero = new Uint8Array(gN);
+  const waterIsZero = new Uint8Array(gN);
+  for (let k = 0; k < gN; k++) {
+    if (srcWater[k] > 0) {
+      waterIsZero[k] = 1;
+    } else {
+      dryIsZero[k] = 1;
+    }
+  }
+
+  const distInSq = computeExactEuclideanDistanceSq(dryIsZero, gSize);
+  const distOutSq = computeExactEuclideanDistanceSq(waterIsZero, gSize);
+
+  const cellM = chunkSizeM / Math.max(1, size);
+  const rawSdf = new Float32Array(gN);
+  for (let k = 0; k < gN; k++) {
+    if (waterIsZero[k]) {
+      rawSdf[k] = (Math.sqrt(distInSq[k]) - 0.5) * cellM;
+    } else {
+      rawSdf[k] = -(Math.sqrt(distOutSq[k]) - 0.5) * cellM;
+    }
+  }
+
+  // Light separable [0.25, 0.5, 0.25] binomial smoothing on signed distance to round off 1-px raster steps
+  const tmpSdf = new Float32Array(gN);
+  for (let y = 0; y < gSize; y++) {
+    const row = y * gSize;
+    for (let x = 0; x < gSize; x++) {
+      const xm = x > 0 ? x - 1 : 0;
+      const xp = x < gSize - 1 ? x + 1 : gSize - 1;
+      tmpSdf[row + x] = 0.25 * rawSdf[row + xm] + 0.5 * rawSdf[row + x] + 0.25 * rawSdf[row + xp];
+    }
+  }
+  const smoothSdf = new Float32Array(gN);
+  for (let y = 0; y < gSize; y++) {
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y < gSize - 1 ? y + 1 : gSize - 1;
+    const row = y * gSize;
+    for (let x = 0; x < gSize; x++) {
+      smoothSdf[row + x] =
+        0.25 * tmpSdf[ym * gSize + x] + 0.5 * tmpSdf[row + x] + 0.25 * tmpSdf[yp * gSize + x];
+    }
+  }
+
+  const sdfHalfBandM = Math.max(cellM * 2.5, WATER_SDF_HALF_BAND_M);
+  const invSdfSpan = 1 / (2 * sdfHalfBandM);
+  const invMaxDepthM = 1 / WATER_MAX_SHORE_DIST_M;
+
+  for (let y = 0; y < size; y++) {
+    const gy = y + pad;
+    const gRow = gy * gSize;
+    const oRow = y * size;
+    for (let x = 0; x < size; x++) {
+      const s = smoothSdf[gRow + (x + pad)];
+      const rNorm = clamp(0.5 + s * invSdfSpan, 0, 1);
+      const depthM = s > 0 ? s : 0;
+      const depth01 = depthM > 0 ? clamp(Math.sqrt(depthM * invMaxDepthM), 0, 1) : 0;
+
+      const k4 = (oRow + x) * 4;
+      out[k4] = Math.round(rNorm * 255);
+      out[k4 + 1] = Math.round(depth01 * 255);
+      out[k4 + 2] = 0;
+      out[k4 + 3] = 255;
+    }
+  }
+
+  return { rgba: out, hasWater: true, allWater: false };
 }
 
