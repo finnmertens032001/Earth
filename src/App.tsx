@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { ControlsOverlay } from './components/ControlsOverlay';
+import { VegetationPreview } from './components/VegetationPreview';
 import {
   CLOUD_REGIME_PRESETS,
   formatIsoDateUtc,
@@ -56,6 +57,14 @@ const INITIAL_HUD: HudSnapshot = {
 };
 
 export default function App() {
+  const isVegPreview = new URLSearchParams(window.location.search).get('preview') === 'vegetation';
+  if (isVegPreview) {
+    return <VegetationPreview />;
+  }
+  return <TerrainExplorerApp />;
+}
+
+function TerrainExplorerApp() {
   const mountRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<TerrainEngine | null>(null);
 

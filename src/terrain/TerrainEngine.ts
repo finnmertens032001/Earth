@@ -121,6 +121,16 @@ import {
   buildStarCatalogBuffers,
   type BuiltConstellationLabel,
 } from './starCatalog';
+import {
+  computeDynamicShadowFrustum,
+  computeDynamicVegDistances,
+  createDynamicPerfState,
+  isPatchInShadowBounds,
+  stepDynamicPerfGovernor,
+  type DynamicPerfState,
+  type DynamicShadowFrustum,
+  type DynamicVegDistances,
+} from './drawDistance';
 
 export type { CloudQualityId, CloudRegimeId, QualityPresetId, SkyClockMode, TimePresetId, WeatherType };
 
@@ -532,6 +542,7 @@ export class TerrainEngine {
   private vegMats: Record<VegetationSpecies, THREE.MeshLambertMaterial | THREE.MeshLambertMaterial[]>;
   private vegTextures: THREE.CanvasTexture[] = [];
   private foliageFadeEntries: Array<{
+    category: 'tree' | 'cactus' | 'rock' | 'shrub' | 'grass';
     baseStart: number;
     baseEnd: number;
     uStart: { value: number };
@@ -553,7 +564,32 @@ export class TerrainEngine {
   };
   private totalVegCount = 0;
   private lastVegScanPos: [number, number] = [1e9, 1e9];
+  private lastVegScanYaw = 0;
+  private lastVegScanTreeCone = 0;
   private vegScanPending = true;
+  private perfState: DynamicPerfState = createDynamicPerfState();
+  private lastRenderWorkMs = 16;
+  private lastDynamicSyncMs = 0;
+  private lastFoliageFadeSig = '';
+  private activeShadowFrustum: DynamicShadowFrustum = computeDynamicShadowFrustum({
+    preset: 'balanced',
+    shadowsEnabled: true,
+    mapSize: 1024,
+    shadowScale: 1,
+    playerX: 0,
+    playerY: 0,
+    playerZ: 0,
+    yaw: 0,
+    pitch: -0.08,
+    aglMeters: EYE_HEIGHT,
+    zoomFactor: 1,
+  });
+  private activeVegDistances: DynamicVegDistances = computeDynamicVegDistances({
+    preset: 'balanced',
+    vegScale: 1,
+    zoomFactor: 1,
+    aglMeters: EYE_HEIGHT,
+  });
 
   // Water bodies, ocean clipmap & global OSM water registry
   private waterNormalTex: THREE.DataTexture;
@@ -741,19 +777,33 @@ export class TerrainEngine {
     this.hemiLight = new THREE.HemisphereLight(0xdceeff, 0x6b7d58, 1.1);
     this.scene.add(this.hemiLight);
 
+    this.activeShadowFrustum = computeDynamicShadowFrustum({
+      preset: this.qualityPreset,
+      shadowsEnabled: this.shadowsEnabled,
+      mapSize: this.shadowMapSize,
+      shadowScale: this.perfState.shadowScale,
+      playerX: 0,
+      playerY: 0,
+      playerZ: 0,
+      yaw: 0,
+      pitch: -0.08,
+      aglMeters: EYE_HEIGHT,
+      zoomFactor: 1,
+    });
+    this.shadowFrustumRadius = this.activeShadowFrustum.radius;
     this.sunLight = new THREE.DirectionalLight(0xfff1d6, 1.5);
     this.sunLight.position.set(1200, 2200, 900);
     this.sunLight.castShadow = !this.isSoftwareGl && this.shadowsEnabled;
     this.sunLight.shadow.mapSize.set(this.shadowMapSize, this.shadowMapSize);
-    this.sunLight.shadow.bias = -0.00045;
-    this.sunLight.shadow.normalBias = 0.08;
+    this.sunLight.shadow.bias = this.activeShadowFrustum.bias;
+    this.sunLight.shadow.normalBias = this.activeShadowFrustum.normalBias;
     this.sunLight.shadow.radius = preset.softShadows ? 2.2 : 1.0;
-    this.sunLight.shadow.camera.near = 100;
-    this.sunLight.shadow.camera.far = 3400;
-    this.sunLight.shadow.camera.left = -this.shadowFrustumRadius;
-    this.sunLight.shadow.camera.right = this.shadowFrustumRadius;
-    this.sunLight.shadow.camera.top = this.shadowFrustumRadius;
-    this.sunLight.shadow.camera.bottom = -this.shadowFrustumRadius;
+    this.sunLight.shadow.camera.near = this.activeShadowFrustum.cameraNear;
+    this.sunLight.shadow.camera.far = this.activeShadowFrustum.cameraFar;
+    this.sunLight.shadow.camera.left = -this.activeShadowFrustum.radius;
+    this.sunLight.shadow.camera.right = this.activeShadowFrustum.radius;
+    this.sunLight.shadow.camera.top = this.activeShadowFrustum.radius;
+    this.sunLight.shadow.camera.bottom = -this.activeShadowFrustum.radius;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -1066,11 +1116,12 @@ export class TerrainEngine {
     const barkMatTree = this.trackFoliageFade(
       createFoliageMaterial({
         map: barkTex,
-        windAmplitude: 0.06,
+        windAmplitude: 0,
         fadeStart: 700,
         fadeEnd: 840,
         uniforms: this.foliageUniforms,
       }),
+      'tree',
       700,
       840
     );
@@ -1082,6 +1133,7 @@ export class TerrainEngine {
         fadeEnd: 340,
         uniforms: this.foliageUniforms,
       }),
+      'shrub',
       270,
       340
     );
@@ -1100,6 +1152,7 @@ export class TerrainEngine {
             translucency: 0.22,
             uniforms: this.foliageUniforms,
           }),
+          'tree',
           700,
           840
         ),
@@ -1117,6 +1170,7 @@ export class TerrainEngine {
             translucency: 0.34,
             uniforms: this.foliageUniforms,
           }),
+          'tree',
           700,
           840
         ),
@@ -1134,6 +1188,7 @@ export class TerrainEngine {
             translucency: 0.36,
             uniforms: this.foliageUniforms,
           }),
+          'tree',
           700,
           840
         ),
@@ -1151,6 +1206,7 @@ export class TerrainEngine {
             translucency: 0.2,
             uniforms: this.foliageUniforms,
           }),
+          'tree',
           700,
           840
         ),
@@ -1158,12 +1214,13 @@ export class TerrainEngine {
       cactus: this.trackFoliageFade(
         createFoliageMaterial({
           map: cactusTex,
-          windAmplitude: 0.04,
+          windAmplitude: 0,
           fadeStart: 420,
           fadeEnd: 520,
           translucency: 0.08,
           uniforms: this.foliageUniforms,
         }),
+        'cactus',
         420,
         520
       ),
@@ -1180,6 +1237,7 @@ export class TerrainEngine {
             translucency: 0.38,
             uniforms: this.foliageUniforms,
           }),
+          'tree',
           700,
           840
         ),
@@ -1197,6 +1255,7 @@ export class TerrainEngine {
             translucency: 0.3,
             uniforms: this.foliageUniforms,
           }),
+          'shrub',
           270,
           340
         ),
@@ -1212,6 +1271,7 @@ export class TerrainEngine {
           translucency: 0.4,
           uniforms: this.foliageUniforms,
         }),
+        'grass',
         70,
         95
       ),
@@ -1223,10 +1283,12 @@ export class TerrainEngine {
           translucency: 0.0,
           uniforms: this.foliageUniforms,
         }),
+        'rock',
         320,
         400
       ),
     };
+    this.applyDynamicFoliageFades(true);
 
     this.applyAtmosphere();
     this.createParticles(this.weather);
@@ -1272,12 +1334,13 @@ export class TerrainEngine {
 
   private trackFoliageFade(
     mat: THREE.MeshLambertMaterial,
+    category: 'tree' | 'cactus' | 'rock' | 'shrub' | 'grass',
     baseStart: number,
     baseEnd: number
   ): THREE.MeshLambertMaterial {
     const uStart = { value: baseStart };
     const uEnd = { value: baseEnd };
-    this.foliageFadeEntries.push({ baseStart, baseEnd, uStart, uEnd });
+    this.foliageFadeEntries.push({ category, baseStart, baseEnd, uStart, uEnd });
     const origOnBeforeCompile = mat.onBeforeCompile.bind(mat);
     mat.onBeforeCompile = (shader, renderer) => {
       origOnBeforeCompile(shader, renderer);
@@ -1285,6 +1348,49 @@ export class TerrainEngine {
       shader.uniforms.uFadeEnd = uEnd;
     };
     return mat;
+  }
+
+  private getAglMeters(): number {
+    if (!this.ready) return EYE_HEIGHT;
+    const gh = this.heightAt(this.player.pos.x, this.player.pos.z);
+    if (gh === null) return EYE_HEIGHT;
+    return Math.max(0, this.player.pos.y - gh);
+  }
+
+  private getCurrentVegDistances(): DynamicVegDistances {
+    return computeDynamicVegDistances({
+      preset: this.qualityPreset,
+      vegScale: this.perfState.vegScale,
+      zoomFactor: this.getZoomFactor(),
+      aglMeters: this.getAglMeters(),
+    });
+  }
+
+  private applyDynamicFoliageFades(force = false): void {
+    const d = this.getCurrentVegDistances();
+    this.activeVegDistances = d;
+    const sig = `${d.treeFadeEnd}|${d.shrubFadeEnd}|${d.grassFadeEnd}|${d.nearDensityScale.toFixed(2)}`;
+    if (!force && sig === this.lastFoliageFadeSig) return;
+    this.lastFoliageFadeSig = sig;
+
+    for (const entry of this.foliageFadeEntries) {
+      if (entry.category === 'tree') {
+        entry.uStart.value = d.treeFadeStart;
+        entry.uEnd.value = d.treeFadeEnd;
+      } else if (entry.category === 'cactus') {
+        entry.uStart.value = d.cactusFadeStart;
+        entry.uEnd.value = d.cactusFadeEnd;
+      } else if (entry.category === 'rock') {
+        entry.uStart.value = d.rockFadeStart;
+        entry.uEnd.value = d.rockFadeEnd;
+      } else if (entry.category === 'shrub') {
+        entry.uStart.value = d.shrubFadeStart;
+        entry.uEnd.value = d.shrubFadeEnd;
+      } else {
+        entry.uStart.value = d.grassFadeStart;
+        entry.uEnd.value = d.grassFadeEnd;
+      }
+    }
   }
 
   private getZoomFactor(): number {
@@ -1304,11 +1410,7 @@ export class TerrainEngine {
     this.terrainUniforms.uZoomScale.value = detailZoom;
     this.oceanUniforms.uZoomScale.value = detailZoom;
 
-    const vegZoom = clamp(zoom, 1, 4.5);
-    for (const entry of this.foliageFadeEntries) {
-      entry.uStart.value = entry.baseStart * vegZoom;
-      entry.uEnd.value = entry.baseEnd * vegZoom;
-    }
+    this.applyDynamicFoliageFades(true);
 
     const now = performance.now();
     if (now - this.lastFovHudEmit > 50) {
@@ -1317,6 +1419,9 @@ export class TerrainEngine {
     }
 
     if (this.ready) {
+      if (!this.isSoftwareGl && this.shadowsEnabled) {
+        this.updateSunShadowFrustum();
+      }
       const crossedThreshold =
         (zoom > 1.15 && Math.abs(zoom - this.lastFovScanZoom) / this.lastFovScanZoom > 0.1) ||
         (zoom <= 1.15 && this.lastFovScanZoom > 1.15);
@@ -1559,18 +1664,22 @@ export class TerrainEngine {
       }
     }
 
-    for (const patch of this.vegPatches.values()) {
-      const shrubEntry = patch.meshes.shrub;
-      if (shrubEntry) shrubEntry.mesh.castShadow = this.castShrubShadows;
-    }
-
     this.applyShadowConfig(preset.shadowMapSize, preset.softShadows);
+    this.applyDynamicFoliageFades(true);
+    this.vegScanPending = true;
+    if (this.ready) {
+      this.updateSunShadowFrustum();
+      this.updateVegetationPatches();
+    }
   }
 
   public setShadowsEnabled(enabled: boolean): void {
     this.shadowsEnabled = enabled;
     const preset = QUALITY_PRESETS[this.qualityPreset];
     this.applyShadowConfig(preset.shadowMapSize, preset.softShadows);
+    if (this.ready) {
+      this.updateSunShadowFrustum();
+    }
   }
 
   private applyShadowConfig(mapSize: number, softShadows: boolean): void {
@@ -1584,12 +1693,6 @@ export class TerrainEngine {
     this.sunLight.castShadow = active;
     this.sunLight.shadow.radius = softShadows ? 2.2 : 1.0;
 
-    this.sunLight.shadow.camera.left = -this.shadowFrustumRadius;
-    this.sunLight.shadow.camera.right = this.shadowFrustumRadius;
-    this.sunLight.shadow.camera.top = this.shadowFrustumRadius;
-    this.sunLight.shadow.camera.bottom = -this.shadowFrustumRadius;
-    this.sunLight.shadow.camera.updateProjectionMatrix();
-
     if (this.shadowMapSize !== mapSize) {
       this.shadowMapSize = mapSize;
       this.sunLight.shadow.mapSize.set(mapSize, mapSize);
@@ -1598,6 +1701,30 @@ export class TerrainEngine {
         this.sunLight.shadow.map = null;
       }
     }
+
+    this.activeShadowFrustum = computeDynamicShadowFrustum({
+      preset: this.qualityPreset,
+      shadowsEnabled: this.shadowsEnabled,
+      mapSize: this.shadowMapSize,
+      shadowScale: this.perfState.shadowScale,
+      playerX: this.player.pos.x,
+      playerY: this.player.pos.y,
+      playerZ: this.player.pos.z,
+      yaw: this.player.yaw,
+      pitch: this.player.pitch,
+      aglMeters: this.getAglMeters(),
+      zoomFactor: this.getZoomFactor(),
+    });
+    this.shadowFrustumRadius = this.activeShadowFrustum.radius;
+    this.sunLight.shadow.bias = this.activeShadowFrustum.bias;
+    this.sunLight.shadow.normalBias = this.activeShadowFrustum.normalBias;
+    this.sunLight.shadow.camera.near = this.activeShadowFrustum.cameraNear;
+    this.sunLight.shadow.camera.far = this.activeShadowFrustum.cameraFar;
+    this.sunLight.shadow.camera.left = -this.activeShadowFrustum.radius;
+    this.sunLight.shadow.camera.right = this.activeShadowFrustum.radius;
+    this.sunLight.shadow.camera.top = this.activeShadowFrustum.radius;
+    this.sunLight.shadow.camera.bottom = -this.activeShadowFrustum.radius;
+    this.sunLight.shadow.camera.updateProjectionMatrix();
 
     if (prevEnabled !== active || typeChanged) {
       this.renderer.shadowMap.needsUpdate = true;
@@ -3219,15 +3346,43 @@ export class TerrainEngine {
   }
 
   private updateSunShadowFrustum(): void {
-    const texelWorld = (this.shadowFrustumRadius * 2) / Math.max(256, this.shadowMapSize);
-    const snapX = Math.round(this.player.pos.x / texelWorld) * texelWorld;
-    const snapZ = Math.round(this.player.pos.z / texelWorld) * texelWorld;
-    const snapY = Math.round(this.player.pos.y / texelWorld) * texelWorld;
-    this.sunLight.target.position.set(snapX, snapY, snapZ);
+    const next = computeDynamicShadowFrustum({
+      preset: this.qualityPreset,
+      shadowsEnabled: this.shadowsEnabled,
+      mapSize: this.shadowMapSize,
+      shadowScale: this.perfState.shadowScale,
+      playerX: this.player.pos.x,
+      playerY: this.player.pos.y,
+      playerZ: this.player.pos.z,
+      yaw: this.player.yaw,
+      pitch: this.player.pitch,
+      aglMeters: this.getAglMeters(),
+      zoomFactor: this.getZoomFactor(),
+    });
+    const projChanged =
+      next.radius !== this.activeShadowFrustum.radius ||
+      Math.abs(next.cameraFar - this.activeShadowFrustum.cameraFar) >= 32;
+
+    this.activeShadowFrustum = next;
+    this.shadowFrustumRadius = next.radius;
+
+    if (projChanged) {
+      this.sunLight.shadow.bias = next.bias;
+      this.sunLight.shadow.normalBias = next.normalBias;
+      this.sunLight.shadow.camera.near = next.cameraNear;
+      this.sunLight.shadow.camera.far = next.cameraFar;
+      this.sunLight.shadow.camera.left = -next.radius;
+      this.sunLight.shadow.camera.right = next.radius;
+      this.sunLight.shadow.camera.top = next.radius;
+      this.sunLight.shadow.camera.bottom = -next.radius;
+      this.sunLight.shadow.camera.updateProjectionMatrix();
+    }
+
+    this.sunLight.target.position.set(next.targetX, next.targetY, next.targetZ);
     this.sunLight.position.set(
-      snapX + this._lightDir.x * 1600,
-      snapY + this._lightDir.y * 1600,
-      snapZ + this._lightDir.z * 1600
+      next.targetX + this._lightDir.x * next.lightDistance,
+      next.targetY + this._lightDir.y * next.lightDistance,
+      next.targetZ + this._lightDir.z * next.lightDistance
     );
     this.sunLight.target.updateMatrixWorld();
   }
@@ -4194,12 +4349,14 @@ export class TerrainEngine {
 
   private applyVegDensity(): void {
     const ratio = clamp(this.vegDensity / 2.2, 0.12, 1.0);
+    const nearScale = this.activeVegDistances.nearDensityScale;
     let total = 0;
     for (const patch of this.vegPatches.values()) {
       for (const sp of Object.keys(patch.meshes) as VegetationSpecies[]) {
         const entry = patch.meshes[sp];
         if (!entry) continue;
-        entry.mesh.count = Math.min(entry.maxCount, Math.max(0, Math.round(entry.maxCount * ratio)));
+        const spRatio = sp === 'grass' || sp === 'shrub' ? ratio * nearScale : ratio;
+        entry.mesh.count = Math.min(entry.maxCount, Math.max(0, Math.round(entry.maxCount * spRatio)));
         if (entry.mesh.visible) total += entry.mesh.count;
       }
     }
@@ -4455,13 +4612,26 @@ export class TerrainEngine {
         mesh.setColorAt(k, item.color);
       }
 
+      const inShadow =
+        !this.isSoftwareGl &&
+        this.shadowsEnabled &&
+        isPatchInShadowBounds(
+          patch.centerX,
+          patch.centerZ,
+          PATCH_SIZE * 0.72,
+          this.activeShadowFrustum.targetX,
+          this.activeShadowFrustum.targetZ,
+          this.activeShadowFrustum.radius
+        );
+      const spRatio = sp === 'grass' || sp === 'shrub' ? ratio * this.activeVegDistances.nearDensityScale : ratio;
+
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.boundingSphere = boundSphere.clone();
       mesh.frustumCulled = true;
-      mesh.castShadow = sp === 'grass' ? false : sp === 'shrub' ? this.castShrubShadows : true;
+      mesh.castShadow = !inShadow ? false : sp === 'grass' ? false : sp === 'shrub' ? this.castShrubShadows : true;
       mesh.receiveShadow = true;
-      mesh.count = Math.min(list.length, Math.max(0, Math.round(list.length * ratio)));
+      mesh.count = Math.min(list.length, Math.max(0, Math.round(list.length * spRatio)));
 
       this.vegGroup.add(mesh);
       patch.meshes[sp] = { mesh, maxCount: list.length };
@@ -4475,34 +4645,25 @@ export class TerrainEngine {
   private updateVegetationPatches(): void {
     const px0 = this.player.pos.x;
     const pz0 = this.player.pos.z;
+    const d = this.getCurrentVegDistances();
+    this.activeVegDistances = d;
     const moved = Math.hypot(px0 - this.lastVegScanPos[0], pz0 - this.lastVegScanPos[1]);
-    if (!this.vegScanPending && moved < 18) return;
+    let deltaYaw = Math.abs(this.player.yaw - this.lastVegScanYaw) % (Math.PI * 2);
+    if (deltaYaw > Math.PI) deltaYaw = Math.PI * 2 - deltaYaw;
+    const coneDelta = Math.abs(d.treeCone - this.lastVegScanTreeCone);
+    if (!this.vegScanPending && moved < 18 && deltaYaw < 0.14 && coneDelta < 50) return;
     this.lastVegScanPos = [px0, pz0];
+    this.lastVegScanYaw = this.player.yaw;
+    this.lastVegScanTreeCone = d.treeCone;
 
     const PATCH_SIZE = 320;
-    const zoom = this.getZoomFactor();
-    const vegZoom = clamp(zoom, 1, 4.5);
-    const zoomed = zoom > 1.15;
-
-    const RAD_TREE = 760;
-    const RAD_GRASS_BUILD = 340;
-    const RAD_GRASS_VIS = 240;
-    const RAD_SHRUB_VIS = 440;
-    const RAD_ROCK_VIS = 480;
-    const RAD_CACTUS_VIS = 520;
-
-    const CONE_TREE = zoomed ? Math.min(2600, RAD_TREE * vegZoom) : RAD_TREE;
-    const CONE_GRASS_BUILD = zoomed ? Math.min(960, RAD_GRASS_BUILD * vegZoom) : RAD_GRASS_BUILD;
-    const CONE_GRASS_VIS = zoomed ? Math.min(820, RAD_GRASS_VIS * vegZoom) : RAD_GRASS_VIS;
-    const CONE_SHRUB_VIS = zoomed ? Math.min(1400, RAD_SHRUB_VIS * vegZoom) : RAD_SHRUB_VIS;
-    const CONE_ROCK_VIS = zoomed ? Math.min(1600, RAD_ROCK_VIS * vegZoom) : RAD_ROCK_VIS;
-    const CONE_CACTUS_VIS = zoomed ? Math.min(1800, RAD_CACTUS_VIS * vegZoom) : RAD_CACTUS_VIS;
-
-    const RAD_KEEP = CONE_TREE + PATCH_SIZE * 1.4;
+    const baseRatio = clamp(this.vegDensity / 2.2, 0.12, 1.0);
+    const sh = this.activeShadowFrustum;
+    const shadowsActive = !this.isSoftwareGl && this.shadowsEnabled;
 
     const ppx = Math.floor(px0 / PATCH_SIZE);
     const ppz = Math.floor(pz0 / PATCH_SIZE);
-    const pRad = Math.ceil(CONE_TREE / PATCH_SIZE);
+    const pRad = Math.ceil(d.treeCone / PATCH_SIZE);
 
     const needed: Array<{ key: string; score: number; wantGrass: boolean }> = [];
     for (let dz = -pRad; dz <= pRad; dz++) {
@@ -4512,22 +4673,20 @@ export class TerrainEngine {
         const cx = (px + 0.5) * PATCH_SIZE;
         const cz = (pz + 0.5) * PATCH_SIZE;
         const d2 = (cx - px0) ** 2 + (cz - pz0) ** 2;
-        if (d2 > (CONE_TREE + PATCH_SIZE * 0.72) ** 2) continue;
+        if (d2 > (d.treeCone + PATCH_SIZE * 0.72) ** 2) continue;
 
-        const cone = zoomed
-          ? horizontalViewConeMetrics(
-              px0,
-              pz0,
-              this.player.yaw,
-              this.cameraFov,
-              this.camera.aspect,
-              cx,
-              cz,
-              PATCH_SIZE * 0.75
-            )
-          : { inCone: false, dist: Math.sqrt(d2), alignPenalty: 0 };
+        const cone = horizontalViewConeMetrics(
+          px0,
+          pz0,
+          this.player.yaw,
+          this.cameraFov,
+          this.camera.aspect,
+          cx,
+          cz,
+          PATCH_SIZE * 0.8
+        );
 
-        const effTreeRad = cone.inCone ? CONE_TREE : RAD_TREE;
+        const effTreeRad = cone.inCone ? d.treeCone : d.tree360;
         if (d2 > (effTreeRad + PATCH_SIZE * 0.72) ** 2) continue;
 
         const key = `${px},${pz}`;
@@ -4537,14 +4696,17 @@ export class TerrainEngine {
           this.vegPatches.set(key, patch);
         }
 
-        const effGrassBuild = cone.inCone ? CONE_GRASS_BUILD : RAD_GRASS_BUILD;
-        const effGrassVis = cone.inCone ? CONE_GRASS_VIS : RAD_GRASS_VIS;
-        const effShrubVis = cone.inCone ? CONE_SHRUB_VIS : RAD_SHRUB_VIS;
-        const effRockVis = cone.inCone ? CONE_ROCK_VIS : RAD_ROCK_VIS;
-        const effCactusVis = cone.inCone ? CONE_CACTUS_VIS : RAD_CACTUS_VIS;
+        const effGrassBuild = cone.inCone ? d.grassBuild : Math.min(d.grassBuild, d.grass360 + 85);
+        const effGrassVis = cone.inCone ? d.grassCone : d.grass360;
+        const effShrubVis = cone.inCone ? d.shrubCone : d.shrub360;
+        const effRockVis = cone.inCone ? d.rockCone : d.rock360;
+        const effCactusVis = cone.inCone ? d.cactusCone : d.cactus360;
 
         const wantGrass = d2 <= effGrassBuild ** 2;
         const nearGrass = d2 <= effGrassVis ** 2;
+        const inShadow =
+          shadowsActive &&
+          isPatchInShadowBounds(cx, cz, PATCH_SIZE * 0.72, sh.targetX, sh.targetZ, sh.radius);
 
         for (const sp of Object.keys(patch.meshes) as VegetationSpecies[]) {
           const entry = patch.meshes[sp];
@@ -4554,17 +4716,32 @@ export class TerrainEngine {
           else if (sp === 'rock') entry.mesh.visible = d2 <= effRockVis ** 2;
           else if (sp === 'cactus') entry.mesh.visible = d2 <= effCactusVis ** 2;
           else entry.mesh.visible = d2 <= (effTreeRad + PATCH_SIZE * 0.72) ** 2;
+
+          entry.mesh.castShadow = !inShadow
+            ? false
+            : sp === 'grass'
+              ? false
+              : sp === 'shrub'
+                ? this.castShrubShadows
+                : true;
+
+          if (sp === 'grass' || sp === 'shrub') {
+            entry.mesh.count = Math.min(
+              entry.maxCount,
+              Math.max(0, Math.round(entry.maxCount * baseRatio * d.nearDensityScale))
+            );
+          }
         }
 
         if (!patch.built || (wantGrass && !patch.hasGrass)) {
-          const score = cone.inCone ? d2 * (0.25 + cone.alignPenalty * 2.5) : d2 * 2.2;
+          const score = cone.inCone ? d2 * (0.24 + cone.alignPenalty * 2.4) : d2 * 2.3;
           needed.push({ key, score, wantGrass });
         }
       }
     }
 
     let builtCount = 0;
-    const maxPerFrame = zoom > 1.25 ? 4 : 2;
+    const maxPerFrame = d.maxPatchesPerFrame;
     if (needed.length) {
       needed.sort((a, b) => a.score - b.score);
       for (const item of needed) {
@@ -4581,14 +4758,14 @@ export class TerrainEngine {
     let removed = false;
     for (const [key, patch] of this.vegPatches.entries()) {
       const d2 = (patch.centerX - px0) ** 2 + (patch.centerZ - pz0) ** 2;
-      if (d2 > RAD_KEEP ** 2) {
+      if (d2 > d.keepRadius ** 2) {
         this.disposePatchMeshes(patch);
         this.vegPatches.delete(key);
         removed = true;
       }
     }
 
-    if (builtCount > 0 || removed) {
+    if (builtCount > 0 || removed || deltaYaw >= 0.14 || coneDelta >= 50) {
       let total = 0;
       for (const patch of this.vegPatches.values()) {
         for (const sp of Object.keys(patch.meshes) as VegetationSpecies[]) {
@@ -5295,8 +5472,17 @@ export class TerrainEngine {
   private tick(): void {
     if (this.disposed) return;
     const now = performance.now();
-    const dt = Math.min((now - this.lastTime) / 1000, 0.08);
+    const rawFrameMs = now - this.lastTime;
+    const dt = Math.min(rawFrameMs / 1000, 0.08);
     this.lastTime = now;
+
+    this.perfState = stepDynamicPerfGovernor(this.perfState, {
+      frameMs: rawFrameMs,
+      workMs: this.lastRenderWorkMs,
+      dtSec: dt,
+      isSoftwareGl: this.isSoftwareGl,
+      ready: this.ready,
+    });
 
     this.foliageUniforms.uTime.value = now * 0.001;
     this.starUniforms.uTime.value = now * 0.001;
@@ -5377,6 +5563,10 @@ export class TerrainEngine {
         this.updateChunks();
       }
 
+      if (now - this.lastDynamicSyncMs > 180) {
+        this.lastDynamicSyncMs = now;
+        this.applyDynamicFoliageFades();
+      }
       this.updateVegetationPatches();
       if (
         this.oceanMesh.visible &&
@@ -5432,6 +5622,7 @@ export class TerrainEngine {
     }
 
     this.renderFrame();
+    this.lastRenderWorkMs = performance.now() - now;
     this.scheduleNextTick();
   }
 
@@ -5497,6 +5688,9 @@ export class TerrainEngine {
 
   private emitHud(force: boolean): void {
     if (!force && this.disposed) return;
+    document.body.setAttribute('data-shadow-reach', String(Math.round(this.activeShadowFrustum.forwardReachMeters)));
+    document.body.setAttribute('data-veg-reach', String(this.activeVegDistances.treeCone));
+    document.body.setAttribute('data-perf-scale', this.perfState.perfScale.toFixed(2));
     const [lat, lon] = toLL(this.player.pos.x, this.player.pos.z, {
       tx0: this.tx0,
       ty0: this.ty0,
