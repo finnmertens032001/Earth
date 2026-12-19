@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { patchLightsFragmentBeginForShadowClipmap } from './shadowClipmap';
 import { hash2 } from './math';
 
 const _srgb = new THREE.Color();
@@ -1134,6 +1135,8 @@ export interface FoliageUniforms {
   uCloudTopY: { value: number };
   uCloudCover: { value: number };
   uCloudShadowStrength: { value: number };
+  uShadowClipmap: { value: THREE.Texture | null };
+  uShadowClipmapBounds: { value: THREE.Vector4 };
 }
 
 /**
@@ -1164,7 +1167,7 @@ export function createFoliageMaterial(options: {
   // Tree foliage cards use fadeEnd >= 600 & alphaTest > 0; grass/bushes keep height-based sway.
   const isTreeFoliage = options.fadeEnd >= 600 && (options.alphaTest ?? 0) > 0;
 
-  mat.customProgramCacheKey = () => 'foliage-shader-v4';
+  mat.customProgramCacheKey = () => 'foliage-shader-v5';
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = options.uniforms.uTime;
@@ -1179,6 +1182,8 @@ export function createFoliageMaterial(options: {
     shader.uniforms.uCloudTopY = options.uniforms.uCloudTopY;
     shader.uniforms.uCloudCover = options.uniforms.uCloudCover;
     shader.uniforms.uCloudShadowStrength = options.uniforms.uCloudShadowStrength;
+    shader.uniforms.uShadowClipmap = options.uniforms.uShadowClipmap;
+    shader.uniforms.uShadowClipmapBounds = options.uniforms.uShadowClipmapBounds;
     shader.uniforms.uFadeStart = { value: options.fadeStart };
     shader.uniforms.uFadeEnd = { value: options.fadeEnd };
     shader.uniforms.uWindAmp = { value: options.windAmplitude };
@@ -1249,9 +1254,22 @@ export function createFoliageMaterial(options: {
         uniform float uCloudTopY;
         uniform float uCloudCover;
         uniform float uCloudShadowStrength;
+        uniform sampler2D uShadowClipmap;
+        uniform vec4 uShadowClipmapBounds;
         varying float vRootY;
         varying vec3 vFolWP;
         varying vec3 vFolViewDir;
+
+        float sampleFoliageShadowClipmap(vec2 wxz) {
+          if (uShadowClipmapBounds.w < 0.5 || uSunDir.y <= 0.0) return 1.0;
+          vec2 cUv = (wxz - uShadowClipmapBounds.xy) / max(100.0, uShadowClipmapBounds.z);
+          vec2 e = abs(cUv - 0.5) * 2.0;
+          float edgeFade = smoothstep(0.88, 1.0, max(e.x, e.y));
+          if (edgeFade >= 0.999) return 1.0;
+          float vis = texture2D(uShadowClipmap, clamp(cUv, vec2(0.001), vec2(0.999))).r;
+          float sunFade = smoothstep(0.0, 0.03, uSunDir.y);
+          return mix(1.0, mix(vis, 1.0, edgeFade), sunFade);
+        }
 
         float sampleFoliageCloudShadow(vec3 wp) {
           if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
@@ -1277,6 +1295,11 @@ export function createFoliageMaterial(options: {
         }`
       )
       .replace(
+        '#include <lights_fragment_begin>',
+        `float _fClipVis = sampleFoliageShadowClipmap(vFolWP.xz);
+        ${patchLightsFragmentBeginForShadowClipmap(THREE.ShaderChunk.lights_fragment_begin, '_fClipVis')}`
+      )
+      .replace(
         '#include <lights_fragment_end>',
         `#include <lights_fragment_end>
         float fCloudShadow = sampleFoliageCloudShadow(vFolWP);
@@ -1289,7 +1312,7 @@ export function createFoliageMaterial(options: {
           vec3 vDir = normalize(vFolViewDir);
           float backLit = pow(clamp(dot(vDir, uSunDir), 0.0, 1.0), 3.0);
           float sunVis = smoothstep(-0.04, 0.14, uSunDir.y);
-          float sssScale = uTranslucency * (uShaderQuality > 1.5 ? 0.85 : 0.55) * fCloudShadow;
+          float sssScale = uTranslucency * (uShaderQuality > 1.5 ? 0.85 : 0.55) * fCloudShadow * _fClipVis;
           outgoingLight += diffuseColor.rgb * uSunGlow * backLit * sunVis * sssScale;
         }
         #include <opaque_fragment>`

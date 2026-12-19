@@ -78,6 +78,9 @@ const INITIAL_HUD: HudSnapshot = {
   waterKept: 0,
   waterRejected: 0,
   waterValidatorMs: 0,
+  shadowClipmapMs: 0,
+  shadowClipmapCount: 0,
+  shadowFrustumRadius: 0,
 };
 
 export default function App() {

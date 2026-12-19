@@ -371,7 +371,7 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                 ? 'border-amber-400/70 bg-amber-950/90 text-amber-200'
                 : 'border-white/12 bg-slate-950/88 text-slate-200 hover:bg-slate-900'
             }`}
-            title="Cycle Debug Overlay: Biomes / Rockiness / Rock Types (F3)"
+            title="Cycle Debug Overlay: Biomes / Rockiness / Rock Types / Shadow Clipmap (F3)"
           >
             <Eye className={`h-3.5 w-3.5 ${hud.maskDebug ? 'text-amber-300' : 'text-slate-400'}`} />
             <span>
@@ -381,7 +381,9 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                   ? 'Mask: Rock'
                   : hud.maskDebugMode === 3
                     ? 'Mask: Types'
-                    : 'Mask (F3)'}
+                    : hud.maskDebugMode === 4
+                      ? 'Mask: Shadow'
+                      : 'Mask (F3)'}
             </span>
           </button>
 
@@ -483,6 +485,14 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
             <div className="flex justify-between gap-4">
               <span className="text-slate-400">Water check</span>
               <span>{hud.waterValidatorMs.toFixed(1)} ms</span>
+            </div>
+            <div className="flex justify-between gap-4 border-t border-white/10 pt-1">
+              <span className="text-slate-400">Shadow map</span>
+              <span>{hud.shadowFrustumRadius > 0 ? `${hud.shadowFrustumRadius} m` : 'off'}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Clipmap</span>
+              <span>{hud.shadowClipmapMs.toFixed(1)} ms (#{hud.shadowClipmapCount})</span>
             </div>
           </div>
         </aside>
@@ -636,7 +646,9 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                             ? 'Mode: Rockiness'
                             : hud.maskDebugMode === 3
                               ? 'Mode: Rock Types'
-                              : 'Mask Debug'}
+                              : hud.maskDebugMode === 4
+                                ? 'Mode: Shadow Clipmap'
+                                : 'Mask Debug'}
                       </button>
                     </div>
                   </div>
@@ -674,6 +686,15 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                           {rt.label}
                         </span>
                       ))}
+                    </div>
+                  )}
+                  {hud.maskDebugMode === 4 && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-amber-500/25 bg-slate-900/80 px-3 py-1.5 text-[11px] text-slate-300">
+                      <span className="font-medium text-amber-200">Shadow Clipmap:</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#0d1733]" />Shadowed</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#faf0cc]" />Sunlit</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#2ef273]" />Clipmap Edge</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#472457]" />Outside Coverage</span>
                     </div>
                   )}
                 </div>

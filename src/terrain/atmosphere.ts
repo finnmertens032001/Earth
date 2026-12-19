@@ -58,7 +58,7 @@ export const QUALITY_PRESETS: Record<QualityPresetId, QualityPresetConfig> = {
     shaderQuality: 2,
     shadowsEnabled: true,
     shadowMapSize: 2048,
-    shadowFrustumRadius: 480,
+    shadowFrustumRadius: 416,
     softShadows: true,
     renderScale: 1.0,
     anisotropy: 4,

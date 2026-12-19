@@ -145,6 +145,8 @@ export interface OceanUniforms {
   uCloudShadowStrength: { value: number };
   uCloudBaseY: { value: number };
   uCloudTopY: { value: number };
+  uShadowClipmap: { value: THREE.Texture };
+  uShadowClipmapBounds: { value: THREE.Vector4 };
   uZoomScale: { value: number };
 }
 
@@ -1373,6 +1375,8 @@ export function createRiverLakeWaterMaterial(
     uCloudShadowStrength: { value: number };
     uCloudBaseY: { value: number };
     uCloudTopY: { value: number };
+    uShadowClipmap: { value: THREE.Texture };
+    uShadowClipmapBounds: { value: THREE.Vector4 };
   },
   waterUniforms: WaterMaterialUniforms
 ): THREE.MeshLambertMaterial {
@@ -1385,7 +1389,7 @@ export function createRiverLakeWaterMaterial(
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
   });
-  m.customProgramCacheKey = () => 'osm-water-shader-v3';
+  m.customProgramCacheKey = () => 'osm-water-shader-v4';
   m.onBeforeCompile = (sh) => {
     sh.uniforms.uShaderQuality = terrainUniforms.uShaderQuality;
     sh.uniforms.uSunDir = terrainUniforms.uSunDir;
@@ -1401,6 +1405,8 @@ export function createRiverLakeWaterMaterial(
     sh.uniforms.uCloudShadowStrength = terrainUniforms.uCloudShadowStrength;
     sh.uniforms.uCloudBaseY = terrainUniforms.uCloudBaseY;
     sh.uniforms.uCloudTopY = terrainUniforms.uCloudTopY;
+    sh.uniforms.uShadowClipmap = terrainUniforms.uShadowClipmap;
+    sh.uniforms.uShadowClipmapBounds = terrainUniforms.uShadowClipmapBounds;
 
     sh.uniforms.uTime = waterUniforms.uTime;
     sh.uniforms.uWindSpeed = waterUniforms.uWindSpeed;
@@ -1458,6 +1464,19 @@ export function createRiverLakeWaterMaterial(
         uniform float uCloudShadowStrength;
         uniform float uCloudBaseY;
         uniform float uCloudTopY;
+        uniform sampler2D uShadowClipmap;
+        uniform vec4 uShadowClipmapBounds;
+
+        float sampleWaterShadowClipmap(vec2 wxz) {
+          if (uShadowClipmapBounds.w < 0.5 || uSunDir.y <= 0.0) return 1.0;
+          vec2 cUv = (wxz - uShadowClipmapBounds.xy) / max(100.0, uShadowClipmapBounds.z);
+          vec2 e = abs(cUv - 0.5) * 2.0;
+          float edgeFade = smoothstep(0.88, 1.0, max(e.x, e.y));
+          if (edgeFade >= 0.999) return 1.0;
+          float vis = texture2D(uShadowClipmap, clamp(cUv, vec2(0.001), vec2(0.999))).r;
+          float sunFade = smoothstep(0.0, 0.03, uSunDir.y);
+          return mix(1.0, mix(vis, 1.0, edgeFade), sunFade);
+        }
 
         float sampleWaterCloudShadow(vec3 wp) {
           if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
@@ -1479,7 +1498,9 @@ export function createRiverLakeWaterMaterial(
         '#include <lights_fragment_end>',
         `#include <lights_fragment_end>
         float wCloudShadow = sampleWaterCloudShadow(vWaterWP);
-        reflectedLight.directDiffuse *= wCloudShadow;
+        float wTerrShadow = sampleWaterShadowClipmap(vWaterWP.xz);
+        float wSunVis = wCloudShadow * wTerrShadow;
+        reflectedLight.directDiffuse *= wSunVis;
         reflectedLight.indirectDiffuse *= mix(vec3(0.58, 0.64, 0.76), vec3(1.0), wCloudShadow);`
       )
       .replace(
@@ -1520,7 +1541,7 @@ export function createRiverLakeWaterMaterial(
         vec3 shallowTint = mix(vec3(0.11, 0.26, 0.27), vec3(0.08, 0.24, 0.28), isLake);
         vec3 deepTint = mix(vec3(0.04, 0.12, 0.18), vec3(0.02, 0.08, 0.15), isLake);
         vec3 waterTint = mix(shallowTint, deepTint, smoothstep(0.08, 0.85, edgeDist));
-        vec3 baseLit = outgoingLight * (0.45 + 0.55 * edgeDist) + waterTint * (0.28 + 0.4 * max(uSunDir.y, 0.05)) * wCloudShadow;
+        vec3 baseLit = outgoingLight * (0.45 + 0.55 * edgeDist) + waterTint * (0.28 + 0.4 * max(uSunDir.y, 0.05)) * wCloudShadow * mix(0.52, 1.0, wTerrShadow);
 
         vec3 skyRefl = mix(uSkyHorizon, uSkyZenith, pow(clamp(refl.y, 0.0, 1.0), 0.46));
         if (uStarVis > 0.1 && uShaderQuality > 1.5 && refl.y > 0.05) {
@@ -1533,7 +1554,7 @@ export function createRiverLakeWaterMaterial(
           if (uSunDir.y > -0.02 && uSunDirectVis > 0.01) {
             float shininess = mix(110.0, 48.0, uRainFactor);
             float spec = pow(max(dot(refl, normalize(uSunDir)), 0.0), shininess);
-            outgoingLight += uSunGlow * spec * (0.45 + fresnel * 1.15) * uSunDirectVis * wCloudShadow * smoothstep(-0.02, 0.15, uSunDir.y);
+            outgoingLight += uSunGlow * spec * (0.45 + fresnel * 1.15) * uSunDirectVis * wSunVis * smoothstep(-0.02, 0.15, uSunDir.y);
           }
           if (uMoonLightFactor > 0.01 && uMoonDir.y > -0.01) {
             float moonSpec = pow(max(dot(refl, normalize(uMoonDir)), 0.0), 86.0);
@@ -1544,7 +1565,7 @@ export function createRiverLakeWaterMaterial(
         // Subtle bank-edge shoreline foam & soft bank alpha feathering
         float bankFoam = smoothstep(0.24, 0.02, edgeDist) * smoothstep(0.38, 0.72, foamNoise) * mix(0.45, 0.24, isLake);
         vec3 foamColor = mix(vec3(0.18, 0.22, 0.26), vec3(0.86, 0.92, 0.96), smoothstep(-0.05, 0.22, uSunDir.y));
-        outgoingLight = mix(outgoingLight, foamColor, clamp(bankFoam * wCloudShadow, 0.0, 0.55));
+        outgoingLight = mix(outgoingLight, foamColor, clamp(bankFoam * wCloudShadow * mix(0.62, 1.0, wTerrShadow), 0.0, 0.55));
 
         float bankFade = smoothstep(0.0, 0.14, edgeDist);
         float waterAlpha = mix(0.62, 0.94, smoothstep(0.1, 0.85, edgeDist)) * bankFade;
@@ -1671,6 +1692,8 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
       uniform float uCloudShadowStrength;
       uniform float uCloudBaseY;
       uniform float uCloudTopY;
+      uniform sampler2D uShadowClipmap;
+      uniform vec4 uShadowClipmapBounds;
       uniform float uZoomScale;
 
       varying vec3 vOceanWP;
@@ -1678,6 +1701,17 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
       varying float vWaveSlopeX;
       varying float vWaveSlopeZ;
       varying float vFogDist;
+
+      float sampleOceanShadowClipmap(vec2 wxz) {
+        if (uShadowClipmapBounds.w < 0.5 || uSunDir.y <= 0.0) return 1.0;
+        vec2 cUv = (wxz - uShadowClipmapBounds.xy) / max(100.0, uShadowClipmapBounds.z);
+        vec2 e = abs(cUv - 0.5) * 2.0;
+        float edgeFade = smoothstep(0.88, 1.0, max(e.x, e.y));
+        if (edgeFade >= 0.999) return 1.0;
+        float vis = texture2D(uShadowClipmap, clamp(cUv, vec2(0.001), vec2(0.999))).r;
+        float sunFade = smoothstep(0.0, 0.03, uSunDir.y);
+        return mix(1.0, mix(vis, 1.0, edgeFade), sunFade);
+      }
 
       float sampleOceanCloudShadow(vec3 wp) {
         if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
@@ -1790,6 +1824,7 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
         float fresnel = mix(0.03, 0.96, pow(1.0 - cosTheta, 4.5));
 
         float cloudShadow = sampleOceanCloudShadow(vOceanWP);
+        float terrShadow = sampleOceanShadowClipmap(vOceanWP.xz);
         float dayLight = smoothstep(-0.08, 0.25, uSunDir.y);
 
         // Smooth depth-driven shallow coastal turquoise -> deep open marine sapphire blue
@@ -1798,7 +1833,7 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
         vec3 shallowColor = vec3(0.045, 0.33, 0.37);
         vec3 deepColor = vec3(0.012, 0.065, 0.145);
         vec3 waterBody = mix(deepColor, shallowColor, colorShallow);
-        waterBody *= (0.10 + 0.90 * dayLight) * mix(0.45, 1.0, cloudShadow);
+        waterBody *= (0.10 + 0.90 * dayLight) * mix(0.45, 1.0, cloudShadow) * mix(0.54, 1.0, terrShadow);
 
         vec3 skyRefl = mix(uSkyHorizon, uSkyZenith, pow(clamp(refl.y, 0.0, 1.0), 0.44));
         if (uStarVis > 0.1 && uShaderQuality > 1.5 && refl.y > 0.06) {
@@ -1813,7 +1848,7 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
           float broadExp = 24.0;
           float specTight = pow(max(dot(refl, normalize(uSunDir)), 0.0), glitterExp);
           float specBroad = pow(max(dot(refl, normalize(uSunDir)), 0.0), broadExp) * 0.14;
-          col += uSunGlow * (specTight * 1.4 + specBroad) * (0.35 + fresnel) * uSunDirectVis * cloudShadow * smoothstep(-0.02, 0.14, uSunDir.y);
+          col += uSunGlow * (specTight * 1.4 + specBroad) * (0.35 + fresnel) * uSunDirectVis * cloudShadow * terrShadow * smoothstep(-0.02, 0.14, uSunDir.y);
         }
         if (uMoonLightFactor > 0.01 && uMoonDir.y > -0.01) {
           float moonSpec = pow(max(dot(refl, normalize(uMoonDir)), 0.0), 92.0);
@@ -1827,7 +1862,7 @@ export function createOceanShaderMaterial(uniforms: OceanUniforms): THREE.Shader
           : 0.0;
         float surfWave = 0.5 + 0.5 * sin(waterDepth * 7.2 - uTime * 1.85 + foamNoise * 4.8);
         float foamAmt = foamDepthBand * foamDistFade * smoothstep(0.32, 0.82, surfWave * 0.58 + foamNoise * 0.52);
-        vec3 foamCol = mix(vec3(0.18, 0.22, 0.28), vec3(0.90, 0.95, 0.98), dayLight) * mix(0.55, 1.0, cloudShadow);
+        vec3 foamCol = mix(vec3(0.18, 0.22, 0.28), vec3(0.90, 0.95, 0.98), dayLight) * mix(0.55, 1.0, cloudShadow) * mix(0.62, 1.0, terrShadow);
         col = mix(col, foamCol, clamp(foamAmt * 0.78, 0.0, 0.78));
 
         // Exponential distance fog matching terrain/sky

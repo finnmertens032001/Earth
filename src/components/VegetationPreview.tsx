@@ -134,6 +134,8 @@ export function VegetationPreview() {
       uCloudTopY: { value: 2600 },
       uCloudCover: { value: 0 },
       uCloudShadowStrength: { value: 0 },
+      uShadowClipmap: { value: null },
+      uShadowClipmapBounds: { value: new THREE.Vector4(0, 0, 1000, 0) },
     };
 
     const textures = [

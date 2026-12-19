@@ -60,6 +60,20 @@ import {
   ROCK_TINT_CONFIGS,
 } from './rockLibrary';
 import {
+  assembleClipmapHeightGrid,
+  computeShadowClipmapBounds,
+  patchLightsFragmentBeginForShadowClipmap,
+  SHADOW_CLIPMAP_HALF_EXTENT_M,
+  SHADOW_CLIPMAP_SIZE,
+  SHADOW_CLIPMAP_SPAN_M,
+  shouldRecomputeShadowClipmap,
+  type ChunkHeightSource,
+} from './shadowClipmap';
+import type {
+  ShadowClipmapWorkerRequest,
+  ShadowClipmapWorkerResponse,
+} from './shadowClipmapWorker';
+import {
   appendRiverRibbonToBuffers,
   BBox2D,
   bboxOverlaps,
@@ -208,7 +222,7 @@ export interface HudSnapshot {
   ready: boolean;
   pointerLocked: boolean;
   maskDebug: boolean;
-  /** 0 = off, 1 = biomes/water origin, 2 = rockiness, 3 = rock type */
+  /** 0 = off, 1 = biomes/water origin, 2 = rockiness, 3 = rock type, 4 = shadow clipmap */
   maskDebugMode: number;
   fovDeg: number;
   perfDebug: boolean;
@@ -233,6 +247,9 @@ export interface HudSnapshot {
   waterKept: number;
   waterRejected: number;
   waterValidatorMs: number;
+  shadowClipmapMs: number;
+  shadowClipmapCount: number;
+  shadowFrustumRadius: number;
 }
 
 export interface EngineInitialConfig {
@@ -454,6 +471,7 @@ export class TerrainEngine {
   private lastChunkTexturesResident = 0;
   private shadersWarmedUp = false;
   private shadowsEnabled: boolean;
+  private userShadowsDisabled = false;
   private softShadowsEnabled = true;
   private shadowFrustumRadius = 145;
   private shadowMapSize = 1024;
@@ -511,6 +529,20 @@ export class TerrainEngine {
   private shadowFrameCounter = 0;
   private cloudNoiseWorker: Worker | null = null;
   private cloudNoiseReady = false;
+  private shadowClipmapTex: THREE.DataTexture;
+  private shadowClipmapWorker: Worker | null = null;
+  private shadowClipmapInFlight = false;
+  private shadowClipmapReqId = 0;
+  private shadowClipmapHasRun = false;
+  private shadowClipmapChunksDirty = true;
+  private shadowClipmapLastChunkMs = 0;
+  private shadowClipmapLastReqMs = -Infinity;
+  private shadowClipmapLastCenterX = 1e9;
+  private shadowClipmapLastCenterZ = 1e9;
+  private shadowClipmapLastSunAz = 0;
+  private shadowClipmapLastSunEl = 0;
+  private shadowClipmapMs = 0;
+  private shadowClipmapCount = 0;
   private rockLibraryReady = false;
   private rockLibraryRequestedSize = 0;
   private rockLoadPromise: Promise<void> | null = null;
@@ -666,6 +698,8 @@ export class TerrainEngine {
     uCloudShadowStrength: { value: number };
     uCloudBaseY: { value: number };
     uCloudTopY: { value: number };
+    uShadowClipmap: { value: THREE.Texture };
+    uShadowClipmapBounds: { value: THREE.Vector4 };
   };
 
   // Realistic multi-species spatial-patch vegetation system (frustum-culled & incremental)
@@ -702,6 +736,8 @@ export class TerrainEngine {
     uCloudTopY: { value: 2600 },
     uCloudCover: { value: 0.42 },
     uCloudShadowStrength: { value: 0 },
+    uShadowClipmap: { value: null },
+    uShadowClipmapBounds: { value: new THREE.Vector4(0, 0, SHADOW_CLIPMAP_SPAN_M, 0) },
   };
   private totalVegCount = 0;
   private lastVegScanPos: [number, number] = [1e9, 1e9];
@@ -1220,7 +1256,27 @@ export class TerrainEngine {
     );
     const rockMacroMix = ROCK_TINT_CONFIGS.map((cfg) => cfg.macroMix);
 
+    const initClipBuf = new Uint8Array(SHADOW_CLIPMAP_SIZE * SHADOW_CLIPMAP_SIZE);
+    initClipBuf.fill(255);
+    this.shadowClipmapTex = new THREE.DataTexture(
+      initClipBuf,
+      SHADOW_CLIPMAP_SIZE,
+      SHADOW_CLIPMAP_SIZE,
+      THREE.RedFormat,
+      THREE.UnsignedByteType
+    );
+    this.shadowClipmapTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.shadowClipmapTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.shadowClipmapTex.minFilter = THREE.LinearFilter;
+    this.shadowClipmapTex.magFilter = THREE.LinearFilter;
+    this.shadowClipmapTex.generateMipmaps = false;
+    this.shadowClipmapTex.flipY = false;
+    this.shadowClipmapTex.unpackAlignment = 1;
+    this.shadowClipmapTex.colorSpace = THREE.NoColorSpace;
+    this.shadowClipmapTex.needsUpdate = true;
+
     this.foliageUniforms.uCloudShadowMap.value = this.cloudShadowRT.texture;
+    this.foliageUniforms.uShadowClipmap.value = this.shadowClipmapTex;
     this.terrainUniforms = {
       noiseTex: this.noiseUniform,
       uShaderQuality: { value: preset.shaderQuality },
@@ -1247,6 +1303,8 @@ export class TerrainEngine {
       uCloudShadowStrength: this.foliageUniforms.uCloudShadowStrength,
       uCloudBaseY: this.foliageUniforms.uCloudBaseY,
       uCloudTopY: this.foliageUniforms.uCloudTopY,
+      uShadowClipmap: this.foliageUniforms.uShadowClipmap as { value: THREE.Texture },
+      uShadowClipmapBounds: this.foliageUniforms.uShadowClipmapBounds,
     };
 
     // Shared realistic water shading, lake group & ocean clipmap
@@ -1311,6 +1369,8 @@ export class TerrainEngine {
       uCloudShadowStrength: this.terrainUniforms.uCloudShadowStrength,
       uCloudBaseY: this.terrainUniforms.uCloudBaseY,
       uCloudTopY: this.terrainUniforms.uCloudTopY,
+      uShadowClipmap: this.terrainUniforms.uShadowClipmap,
+      uShadowClipmapBounds: this.terrainUniforms.uShadowClipmapBounds,
       uZoomScale: this.terrainUniforms.uZoomScale,
     };
     this.oceanMat = createOceanShaderMaterial(this.oceanUniforms);
@@ -1857,6 +1917,7 @@ export class TerrainEngine {
       if (!this.isSoftwareGl && this.shadowsEnabled) {
         this.updateSunShadowFrustum();
       }
+      this.updateShadowClipmapIfNeeded(now);
       const crossedThreshold =
         (zoom > 1.15 && Math.abs(zoom - this.lastFovScanZoom) / this.lastFovScanZoom > 0.1) ||
         (zoom <= 1.15 && this.lastFovScanZoom > 1.15);
@@ -2163,7 +2224,9 @@ export class TerrainEngine {
     this.qualityMode = presetId;
     this.qualityPreset = presetId;
     const preset = QUALITY_PRESETS[presetId];
+    this.userShadowsDisabled = false;
     this.shadowsEnabled = preset.shadowsEnabled;
+    this.syncShadowClipmapEnabled();
     this.softShadowsEnabled = preset.softShadows;
     this.shadowFrustumRadius = preset.shadowFrustumRadius;
     this.castShrubShadows = preset.castShrubShadows;
@@ -2215,8 +2278,9 @@ export class TerrainEngine {
     this.castShrubShadows = preset.castShrubShadows;
     this.texAnisotropy = preset.anisotropy;
     this.renderScale = cfg.renderScale;
-    this.shadowsEnabled = cfg.shadowsEnabled;
+    this.shadowsEnabled = this.userShadowsDisabled ? false : cfg.shadowsEnabled;
     this.softShadowsEnabled = cfg.softShadows;
+    this.syncShadowClipmapEnabled();
     this.drawDist = cfg.drawDist;
     this.vegDensity = cfg.vegDensity;
 
@@ -2252,7 +2316,9 @@ export class TerrainEngine {
   }
 
   public setShadowsEnabled(enabled: boolean): void {
+    this.userShadowsDisabled = !enabled;
     this.shadowsEnabled = enabled;
+    this.syncShadowClipmapEnabled();
     const preset = QUALITY_PRESETS[this.qualityPreset];
     const targetMapSize = this.qualityMode === 'auto' ? this.shadowMapSize : preset.shadowMapSize;
     const targetSoft = this.qualityMode === 'auto' ? this.softShadowsEnabled : preset.softShadows;
@@ -2260,6 +2326,11 @@ export class TerrainEngine {
     if (this.ready) {
       this.updateSunShadowFrustum();
     }
+  }
+
+  private syncShadowClipmapEnabled(): void {
+    const enabled = this.shadowClipmapHasRun && !this.userShadowsDisabled;
+    this.terrainUniforms.uShadowClipmapBounds.value.w = enabled ? 1 : 0;
   }
 
   private applyShadowConfig(mapSize: number, softShadows: boolean): void {
@@ -2479,7 +2550,7 @@ export class TerrainEngine {
   }
 
   public setMaskDebugMode(mode: number): void {
-    const next = ((Math.round(mode) % 4) + 4) % 4;
+    const next = ((Math.round(mode) % 5) + 5) % 5;
     this.maskDebugMode = next;
     this.maskDebug = next > 0;
     this.terrainUniforms.uMaskDebug.value = next > 0 ? 1 : 0;
@@ -2492,7 +2563,7 @@ export class TerrainEngine {
   }
 
   public toggleMaskDebug(): void {
-    this.setMaskDebugMode((this.maskDebugMode + 1) % 4);
+    this.setMaskDebugMode((this.maskDebugMode + 1) % 5);
   }
 
   public setPerfDebug(enabled: boolean): void {
@@ -4009,6 +4080,108 @@ export class TerrainEngine {
     }
   }
 
+  private ensureShadowClipmapWorker(): Worker | null {
+    if (this.shadowClipmapWorker) return this.shadowClipmapWorker;
+    if (typeof Worker === 'undefined') return null;
+    try {
+      const worker = new Worker(new URL('./shadowClipmapWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      worker.onmessage = (e: MessageEvent<ShadowClipmapWorkerResponse>) => {
+        this.shadowClipmapInFlight = false;
+        const msg = e.data;
+        if (this.disposed || msg.gen !== this.gen) return;
+        if (msg.error || !msg.visBuffer) return;
+        const dst = this.shadowClipmapTex.image.data as Uint8Array;
+        const src = new Uint8Array(msg.visBuffer);
+        if (src.length === dst.length) {
+          dst.set(src);
+          this.shadowClipmapTex.needsUpdate = true;
+          this.shadowClipmapHasRun = true;
+          this.terrainUniforms.uShadowClipmapBounds.value.set(
+            msg.originX,
+            msg.originZ,
+            msg.spanM,
+            this.userShadowsDisabled ? 0 : 1
+          );
+          this.shadowClipmapMs = msg.elapsedMs;
+          this.shadowClipmapCount++;
+        }
+      };
+      worker.onerror = () => {
+        this.shadowClipmapInFlight = false;
+      };
+      this.shadowClipmapWorker = worker;
+      return worker;
+    } catch {
+      return null;
+    }
+  }
+
+  private updateShadowClipmapIfNeeded(now: number): void {
+    if (!this.ready || this.disposed || this.userShadowsDisabled) return;
+    if (this.chunks.size === 0) return;
+
+    const should = shouldRecomputeShadowClipmap({
+      nowMs: now,
+      hasRunOnce: this.shadowClipmapHasRun,
+      inFlight: this.shadowClipmapInFlight,
+      lastReqMs: this.shadowClipmapLastReqMs,
+      playerX: this.player.pos.x,
+      playerZ: this.player.pos.z,
+      lastCenterX: this.shadowClipmapLastCenterX,
+      lastCenterZ: this.shadowClipmapLastCenterZ,
+      sunAzimuthDeg: this.atmState.sunAzimuthDeg,
+      sunElevationDeg: this.atmState.sunElevationDeg,
+      lastSunAzimuthDeg: this.shadowClipmapLastSunAz,
+      lastSunElevationDeg: this.shadowClipmapLastSunEl,
+      chunksDirty: this.shadowClipmapChunksDirty,
+      lastChunkChangeMs: this.shadowClipmapLastChunkMs,
+    });
+    if (!should) return;
+
+    const worker = this.ensureShadowClipmapWorker();
+    if (!worker) return;
+
+    const bounds = computeShadowClipmapBounds(
+      this.player.pos.x,
+      this.player.pos.z,
+      SHADOW_CLIPMAP_SIZE,
+      SHADOW_CLIPMAP_HALF_EXTENT_M
+    );
+    const sources: ChunkHeightSource[] = [];
+    for (const c of this.chunks.values()) {
+      const grid = c.H2 ?? c.H;
+      if (!grid) continue;
+      sources.push({ x: c.x, y: c.y, grid, res: TILE_RES });
+    }
+    if (sources.length === 0) return;
+
+    const heights = assembleClipmapHeightGrid(bounds, sources, this.tx0, this.ty0, this.cs);
+    const sun = this.skyUniforms.uSunDir.value;
+    const req: ShadowClipmapWorkerRequest = {
+      id: ++this.shadowClipmapReqId,
+      gen: this.gen,
+      size: bounds.size,
+      originX: bounds.originX,
+      originZ: bounds.originZ,
+      spanM: bounds.spanM,
+      texelM: bounds.texelM,
+      sunDir: [sun.x, sun.y, sun.z],
+      heightsBuffer: heights.buffer as ArrayBuffer,
+      softBlur: true,
+    };
+
+    this.shadowClipmapInFlight = true;
+    this.shadowClipmapLastReqMs = now;
+    this.shadowClipmapLastCenterX = bounds.centerX;
+    this.shadowClipmapLastCenterZ = bounds.centerZ;
+    this.shadowClipmapLastSunAz = this.atmState.sunAzimuthDeg;
+    this.shadowClipmapLastSunEl = this.atmState.sunElevationDeg;
+    this.shadowClipmapChunksDirty = false;
+    worker.postMessage(req, [req.heightsBuffer]);
+  }
+
   private createParticles(type: WeatherType): void {
     if (this.particleSystem) {
       this.scene.remove(this.particleSystem);
@@ -4147,7 +4320,7 @@ export class TerrainEngine {
     rockFieldTex?: THREE.DataTexture | null
   ): THREE.MeshLambertMaterial {
     const m = new THREE.MeshLambertMaterial({ map, side: THREE.FrontSide });
-    m.customProgramCacheKey = () => 'terrain-shader-v13';
+    m.customProgramCacheKey = () => 'terrain-shader-v14';
     m.onBeforeCompile = (sh) => {
       sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
       sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
@@ -4185,6 +4358,8 @@ export class TerrainEngine {
       sh.uniforms.uCloudShadowStrength = this.terrainUniforms.uCloudShadowStrength;
       sh.uniforms.uCloudBaseY = this.terrainUniforms.uCloudBaseY;
       sh.uniforms.uCloudTopY = this.terrainUniforms.uCloudTopY;
+      sh.uniforms.uShadowClipmap = this.terrainUniforms.uShadowClipmap;
+      sh.uniforms.uShadowClipmapBounds = this.terrainUniforms.uShadowClipmapBounds;
 
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec3 vWP; varying vec3 vWNorm; varying vec2 vMaskUv;')
@@ -4235,6 +4410,19 @@ export class TerrainEngine {
           uniform float uCloudShadowStrength;
           uniform float uCloudBaseY;
           uniform float uCloudTopY;
+          uniform sampler2D uShadowClipmap;
+          uniform vec4 uShadowClipmapBounds;
+
+          float sampleTerrainShadowClipmap(vec2 wxz) {
+            if (uShadowClipmapBounds.w < 0.5 || uSunDir.y <= 0.0) return 1.0;
+            vec2 cUv = (wxz - uShadowClipmapBounds.xy) / max(100.0, uShadowClipmapBounds.z);
+            vec2 e = abs(cUv - 0.5) * 2.0;
+            float edgeFade = smoothstep(0.88, 1.0, max(e.x, e.y));
+            if (edgeFade >= 0.999) return 1.0;
+            float vis = texture2D(uShadowClipmap, clamp(cUv, vec2(0.001), vec2(0.999))).r;
+            float sunFade = smoothstep(0.0, 0.03, uSunDir.y);
+            return mix(1.0, mix(vis, 1.0, edgeFade), sunFade);
+          }
 
           float sampleWorldCloudShadow(vec3 wp) {
             if (uCloudShadowStrength <= 0.005 || uCloudCover <= 0.005 || uSunDir.y <= 0.02) return 1.0;
@@ -4698,16 +4886,34 @@ export class TerrainEngine {
               vec3 c3 = vec3(0.94, 0.18, 0.12);
               dbgCol = rk < 0.33 ? mix(c0, c1, rk / 0.33) : (rk < 0.66 ? mix(c1, c2, (rk - 0.33) / 0.33) : mix(c2, c3, (rk - 0.66) / 0.34));
               dbgCol = mix(dbgCol, vec3(0.84, 0.98, 0.72), sc * 0.55);
-            } else {
+            } else if (uMaskDebugMode < 3.5) {
               // Mode 3: Dominant rock type colors (exact texelFetch so LinearFilter never creates false IDs)
               ivec2 tSz = textureSize(uRockFieldTex, 0);
               ivec2 tc = clamp(ivec2(mUv * vec2(tSz)), ivec2(0), tSz - ivec2(1));
               vec4 rfExact = texelFetch(uRockFieldTex, tc, 0);
               float rId = rfExact.b > 0.52 ? 8.0 : floor(rfExact.g * 8.0 + 0.5);
               dbgCol = rfExact.r > 0.04 ? rockTypeDebugColor(rId) : vec3(0.18, 0.22, 0.20);
+            } else {
+              // Mode 4: Far-field terrain sun-visibility shadow clipmap (with coverage edge marker)
+              vec2 cUv = (vWP.xz - uShadowClipmapBounds.xy) / max(100.0, uShadowClipmapBounds.z);
+              vec2 cE = abs(cUv - 0.5) * 2.0;
+              float cMax = max(cE.x, cE.y);
+              if (cMax <= 1.0 && uShadowClipmapBounds.w > 0.5) {
+                float cv = texture2D(uShadowClipmap, clamp(cUv, vec2(0.001), vec2(0.999))).r;
+                dbgCol = mix(vec3(0.05, 0.09, 0.20), vec3(0.98, 0.94, 0.80), cv);
+                float rim = smoothstep(0.88, 0.94, cMax) * (1.0 - smoothstep(0.96, 1.0, cMax));
+                dbgCol = mix(dbgCol, vec3(0.18, 0.95, 0.45), rim * 0.85);
+              } else {
+                dbgCol = vec3(0.28, 0.14, 0.34);
+              }
             }
             diffuseColor.rgb = mix(diffuseColor.rgb, dbgCol, 0.78);
           }`
+        )
+        .replace(
+          '#include <lights_fragment_begin>',
+          `float _tClipVis = sampleTerrainShadowClipmap(vWP.xz);
+          ${patchLightsFragmentBeginForShadowClipmap(THREE.ShaderChunk.lights_fragment_begin, '_tClipVis')}`
         )
         .replace(
           '#include <lights_fragment_end>',
@@ -4756,7 +4962,7 @@ export class TerrainEngine {
             waterBody = mix(waterBody, deepCol, smoothstep(0.30, 0.92, waterDepth01));
 
             float dayLight = smoothstep(-0.08, 0.25, uSunDir.y);
-            waterBody *= (0.10 + 0.90 * dayLight) * mix(0.45, 1.0, cShadow);
+            waterBody *= (0.10 + 0.90 * dayLight) * mix(0.45, 1.0, cShadow) * mix(0.54, 1.0, _tClipVis);
 
             vec3 skyReflW = mix(uSkyHorizon, uSkyZenith, pow(clamp(reflW.y, 0.0, 1.0), 0.46));
             vec3 procWaterCol = mix(waterBody, skyReflW, fresnelW * 0.85);
@@ -4765,7 +4971,7 @@ export class TerrainEngine {
               float specExp = mix(140.0, 52.0, uRainFactor);
               float specTight = pow(max(dot(reflW, normalize(uSunDir)), 0.0), specExp);
               float specBroad = pow(max(dot(reflW, normalize(uSunDir)), 0.0), 22.0) * 0.12;
-              procWaterCol += uSunGlow * (specTight * 1.15 + specBroad) * (0.35 + fresnelW) * uSunDirectVis * cShadow * smoothstep(-0.02, 0.14, uSunDir.y);
+              procWaterCol += uSunGlow * (specTight * 1.15 + specBroad) * (0.35 + fresnelW) * uSunDirectVis * cShadow * _tClipVis * smoothstep(-0.02, 0.14, uSunDir.y);
             }
             if (uMoonLightFactor > 0.01 && uMoonDir.y > -0.01) {
               float moonSpec = pow(max(dot(reflW, normalize(uMoonDir)), 0.0), 88.0);
@@ -4774,7 +4980,7 @@ export class TerrainEngine {
 
             float shoreFoamBand = (1.0 - smoothstep(0.01, 0.14, waterDepth01)) * smoothstep(0.48, 0.72, waterSdf);
             float shoreFoam = shoreFoamBand * dm * smoothstep(0.46, 0.78, foamNoise);
-            vec3 shoreFoamCol = mix(vec3(0.18, 0.22, 0.28), vec3(0.88, 0.94, 0.97), dayLight) * mix(0.55, 1.0, cShadow);
+            vec3 shoreFoamCol = mix(vec3(0.18, 0.22, 0.28), vec3(0.88, 0.94, 0.97), dayLight) * mix(0.55, 1.0, cShadow) * mix(0.62, 1.0, _tClipVis);
             procWaterCol = mix(procWaterCol, shoreFoamCol, clamp(shoreFoam * 0.45, 0.0, 0.45));
 
             outgoingLight = mix(outgoingLight, procWaterCol, waterCov);
@@ -7367,6 +7573,8 @@ export class TerrainEngine {
       if (newlyElevated || vecOceanUpdated) {
         this.updateTerrainBoundsFromChunks();
         this.oceanMaskDirty = true;
+        this.shadowClipmapChunksDirty = true;
+        this.shadowClipmapLastChunkMs = performance.now();
       }
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
@@ -7849,6 +8057,12 @@ export class TerrainEngine {
     this.oceanPendingMeta.clear();
     this.lastOceanCenter = [1e9, 1e9];
     this.hasTerrainBounds = false;
+    this.shadowClipmapInFlight = false;
+    this.shadowClipmapHasRun = false;
+    this.shadowClipmapChunksDirty = true;
+    this.shadowClipmapLastChunkMs = performance.now();
+    this.shadowClipmapLastReqMs = -Infinity;
+    this.terrainUniforms.uShadowClipmapBounds.value.w = 0;
     this.clearVegetationPatches();
     this.centerLat = lat;
     this.centerLon = lon;
@@ -8175,6 +8389,7 @@ export class TerrainEngine {
       if (!this.isSoftwareGl && this.shadowsEnabled) {
         this.updateSunShadowFrustum();
       }
+      this.updateShadowClipmapIfNeeded(now);
 
       // Refresh local terrain skyline occlusion & elevation airmass when player moves noticeably
       const movedHor = Math.hypot(
@@ -8343,6 +8558,9 @@ export class TerrainEngine {
       waterKept: this.chunks.get(this.pChunk().join(','))?.waterStats?.kept ?? 0,
       waterRejected: this.chunks.get(this.pChunk().join(','))?.waterStats?.rejected ?? 0,
       waterValidatorMs: this.chunks.get(this.pChunk().join(','))?.waterStats?.ms ?? 0,
+      shadowClipmapMs: this.shadowClipmapMs,
+      shadowClipmapCount: this.shadowClipmapCount,
+      shadowFrustumRadius: !this.isSoftwareGl && this.shadowsEnabled ? this.activeShadowFrustum.radius : 0,
     });
   }
 
@@ -8371,6 +8589,11 @@ export class TerrainEngine {
       this.cloudNoiseWorker.terminate();
       this.cloudNoiseWorker = null;
     }
+    if (this.shadowClipmapWorker) {
+      this.shadowClipmapWorker.terminate();
+      this.shadowClipmapWorker = null;
+    }
+    this.shadowClipmapTex.dispose();
     this.oceanSentChunkRevs.clear();
     this.oceanPendingMeta.clear();
     this.clearVegetationPatches();

@@ -128,6 +128,8 @@ test('createFoliageMaterial preserves API and compiles wind hooks cleanly', () =
     uCloudTopY: { value: 2600 },
     uCloudCover: { value: 0 },
     uCloudShadowStrength: { value: 0 },
+    uShadowClipmap: { value: null },
+    uShadowClipmapBounds: { value: new THREE.Vector4(0, 0, 1000, 0) },
   };
   const mat = createFoliageMaterial({
     alphaTest: 0.42,
@@ -139,6 +141,6 @@ test('createFoliageMaterial preserves API and compiles wind hooks cleanly', () =
   });
   assert.equal(mat.alphaTest, 0.42);
   assert.equal(mat.side, THREE.DoubleSide);
-  assert.equal(mat.customProgramCacheKey(), 'foliage-shader-v4');
+  assert.equal(mat.customProgramCacheKey(), 'foliage-shader-v5');
   mat.dispose();
 });
