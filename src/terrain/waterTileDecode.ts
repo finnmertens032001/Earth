@@ -17,9 +17,18 @@ export interface DecodedWaterwayLine {
   widthM: number;
 }
 
+export interface DecodedRoadLine {
+  /** Normalized [0..1] tile-space polyline points. */
+  lines: TilePoint[][];
+  roadClass: string;
+  widthM: number;
+  bridge: boolean;
+}
+
 export interface DecodedWaterTile {
   polygons: DecodedWaterPolygon[];
   waterways: DecodedWaterwayLine[];
+  roads: DecodedRoadLine[];
 }
 
 export const WATERWAY_CLASS_WIDTH_M: Record<string, number> = {
@@ -32,18 +41,53 @@ export const WATERWAY_CLASS_WIDTH_M: Record<string, number> = {
   ditch: 2,
 };
 
+export const ROAD_CLASS_WIDTH_M: Record<string, number> = {
+  motorway: 25,
+  trunk: 20,
+  primary: 14,
+  secondary: 12,
+  tertiary: 10,
+  minor: 8,
+  service: 6,
+  track: 5,
+  path: 3,
+  rail: 8,
+};
+
+const ROAD_CLASS_ALIASES: Record<string, string> = {
+  motorway_link: 'motorway',
+  trunk_link: 'trunk',
+  primary_link: 'primary',
+  secondary_link: 'secondary',
+  tertiary_link: 'tertiary',
+  residential: 'minor',
+  unclassified: 'minor',
+  living_street: 'minor',
+  street: 'minor',
+  footway: 'path',
+  cycleway: 'path',
+  bridleway: 'path',
+  steps: 'path',
+};
+
 export function resolveVectorWaterwayWidthM(waterwayClass: string): number {
   return WATERWAY_CLASS_WIDTH_M[waterwayClass] ?? 4;
 }
 
+export function resolveVectorRoadWidthM(roadClass: string): number | null {
+  const canonical = ROAD_CLASS_ALIASES[roadClass] ?? roadClass;
+  return ROAD_CLASS_WIDTH_M[canonical] ?? null;
+}
+
 /**
  * Decodes an OpenMapTiles-compatible Mapbox Vector Tile (.pbf) buffer into normalized [0..1]
- * "water" polygons (with holes) and "waterway" centerlines.
+ * "water" polygons (with holes), "waterway" centerlines, and "transportation" road/rail lines.
  */
 export function decodeWaterTileFromPbf(buffer: ArrayBuffer): DecodedWaterTile {
   const tile = new VectorTile(new PbfReader(new Uint8Array(buffer)));
   const polygons: DecodedWaterPolygon[] = [];
   const waterways: DecodedWaterwayLine[] = [];
+  const roads: DecodedRoadLine[] = [];
 
   const waterLayer = tile.layers.water;
   if (waterLayer) {
@@ -107,5 +151,37 @@ export function decodeWaterTileFromPbf(buffer: ArrayBuffer): DecodedWaterTile {
     }
   }
 
-  return { polygons, waterways };
+  const roadLayer = tile.layers.transportation;
+  if (roadLayer) {
+    for (let i = 0; i < roadLayer.length; i++) {
+      const feat = roadLayer.feature(i);
+      // type 2 === LineString in MVT spec
+      if (feat.type !== 2) continue;
+      const props = feat.properties || {};
+      const rawClass = String(props.class ?? '').toLowerCase();
+      const widthM = resolveVectorRoadWidthM(rawClass);
+      if (widthM === null) continue;
+      const roadClass = ROAD_CLASS_ALIASES[rawClass] ?? rawClass;
+      const brunnel = String(props.brunnel ?? '').toLowerCase();
+      const bridge = brunnel === 'bridge' || Number(props.bridge ?? 0) === 1;
+
+      const invExt = 1 / (feat.extent || 4096);
+      const rawLines = feat.loadGeometry();
+      const lines: TilePoint[][] = [];
+      for (let l = 0; l < rawLines.length; l++) {
+        const rl = rawLines[l];
+        if (rl.length < 2) continue;
+        const pts: TilePoint[] = new Array(rl.length);
+        for (let p = 0; p < rl.length; p++) {
+          pts[p] = [rl[p].x * invExt, rl[p].y * invExt];
+        }
+        lines.push(pts);
+      }
+      if (lines.length > 0) {
+        roads.push({ lines, roadClass, widthM, bridge });
+      }
+    }
+  }
+
+  return { polygons, waterways, roads };
 }

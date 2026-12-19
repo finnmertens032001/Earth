@@ -17,7 +17,6 @@ import {
   MapPin,
   Moon,
   Mountain,
-  Sliders,
   Sparkles,
   Sun,
   Trees,
@@ -38,6 +37,7 @@ import type {
   CloudQualityId,
   CloudRegimeId,
   HudSnapshot,
+  QualityMode,
   QualityPresetId,
   SkyClockMode,
   TimePresetId,
@@ -81,7 +81,7 @@ function shiftIsoDate(dateIso: string, deltaDays: number): string {
   return `${y}-${mo}-${da}`;
 }
 
-type DockTab = 'vegetation' | 'terrain' | 'atmosphere' | 'clouds' | 'teleport';
+type DockTab = 'vegetation' | 'terrain' | 'atmosphere' | 'clouds';
 
 interface ControlsOverlayProps {
   hud: HudSnapshot;
@@ -89,6 +89,7 @@ interface ControlsOverlayProps {
   coordError: string | null;
   vegDensity: number;
   drawDist: number;
+  qualityMode: QualityMode;
   qualityPreset: QualityPresetId;
   shadowsEnabled: boolean;
   renderScale: number;
@@ -115,9 +116,10 @@ interface ControlsOverlayProps {
   audioEnabled: boolean;
   showHelp: boolean;
   onCoordInputChange: (val: string) => void;
-  onTeleport: (coords?: string) => void;
+  onTeleport: (coords?: string) => boolean | void;
   onVegDensityChange: (val: number) => void;
   onDrawDistChange: (val: number) => void;
+  onQualityModeChange: (mode: QualityMode) => void;
   onQualityPresetChange: (preset: QualityPresetId) => void;
   onShadowsToggle: (val: boolean) => void;
   onRenderScaleChange: (val: number) => void;
@@ -158,6 +160,7 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   coordError,
   vegDensity,
   drawDist,
+  qualityMode,
   qualityPreset,
   shadowsEnabled,
   renderScale,
@@ -187,6 +190,7 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   onTeleport,
   onVegDensityChange,
   onDrawDistChange,
+  onQualityModeChange,
   onQualityPresetChange,
   onShadowsToggle,
   onRenderScaleChange,
@@ -223,9 +227,42 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
   const [dockOpen, setDockOpen] = useState(true);
   const [activeTab, setActiveTab] = useState<DockTab>('vegetation');
   const [presetsOpen, setPresetsOpen] = useState(false);
+  const [coordsOpen, setCoordsOpen] = useState(false);
+  const coordsInputRef = useRef<HTMLInputElement>(null);
   const [obsLatDraft, setObsLatDraft] = useState(() => hud.lat.toFixed(4));
   const [obsLonDraft, setObsLonDraft] = useState(() => hud.lon.toFixed(4));
   const prevHudCoordsRef = useRef({ lat: hud.lat, lon: hud.lon });
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && coordsOpen) {
+        setCoordsOpen(false);
+        return;
+      }
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
+      if (e.code === 'KeyC') {
+        e.preventDefault();
+        setCoordsOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            if (document.pointerLockElement) {
+              document.exitPointerLock?.();
+            }
+            requestAnimationFrame(() => {
+              coordsInputRef.current?.focus();
+              coordsInputRef.current?.select();
+            });
+          }
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [coordsOpen]);
 
   useEffect(() => {
     const prev = prevHudCoordsRef.current;
@@ -375,6 +412,73 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
         </div>
       </header>
 
+      {hud.perfDebug && (
+        <aside
+          aria-label="Performance debug readout"
+          className="pointer-events-none fixed left-4 top-20 z-20 min-w-[210px] rounded-xl border border-white/12 bg-slate-950/88 px-3 py-2 font-mono text-[11px] tabular-nums text-slate-200 shadow-lg"
+        >
+          <div className="mb-1 flex items-center justify-between border-b border-white/10 pb-1 text-[10px] font-semibold tracking-wider text-emerald-400 uppercase">
+            <span>Perf Debug</span>
+            <span className="text-slate-500">F4</span>
+          </div>
+          <div className="space-y-0.5">
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Frame time</span>
+              <span>{hud.frameMs.toFixed(1)} ms</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Draw calls</span>
+              <span>{hud.drawCalls}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Triangles</span>
+              <span>{hud.triangles.toLocaleString()}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Textures</span>
+              <span>{hud.texturesInMemory}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Tex upgrades</span>
+              <span>{hud.texUpgradesInFlight} active / {hud.texUpgradesQueued} q</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Active bakes</span>
+              <span>{hud.activeBakes}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Tile downloads</span>
+              <span>{hud.tileDownloadsInFlight}</span>
+            </div>
+            <div className="flex justify-between gap-4 border-t border-white/10 pt-1">
+              <span className="text-slate-400">Quality</span>
+              <span className="text-emerald-300">{hud.autoQualityLabel}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Chunk tex cap</span>
+              <span>{hud.chunkTexturesResident}/{hud.chunkTexturesCap}{hud.memoryBudgetLow ? ' (low)' : ''}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Veg patches</span>
+              <span>{hud.vegPatchesResident}/{hud.vegPatchesCap}</span>
+            </div>
+            <div className="flex justify-between gap-4 border-t border-white/10 pt-1">
+              <span className="text-slate-400">Water T/C/K/R</span>
+              <span>
+                <span className="text-[#4a8fff]">{hud.waterTrusted}</span>/
+                <span className="text-[#14d9eb]">{hud.waterConnected}</span>/
+                <span className="text-[#2ee075]">{hud.waterKept}</span>/
+                <span className="text-[#ff38b8]">{hud.waterRejected}</span>
+              </span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-400">Water check</span>
+              <span>{hud.waterValidatorMs.toFixed(1)} ms</span>
+            </div>
+          </div>
+        </aside>
+      )}
+
       {/* Locations Popover */}
       {presetsOpen && (
         <aside
@@ -440,7 +544,6 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                     { id: 'terrain', label: 'Terrain & OSM', icon: Mountain },
                     { id: 'atmosphere', label: 'Atmosphere', icon: Sun },
                     { id: 'clouds', label: 'Clouds', icon: Cloud },
-                    { id: 'teleport', label: 'Coordinates', icon: Sliders },
                   ].map((tab) => {
                     const Icon = tab.icon;
                     const active = activeTab === tab.id;
@@ -526,7 +629,10 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-amber-500/25 bg-slate-900/80 px-3 py-1.5 text-[11px] text-slate-300">
                       <span className="font-medium text-amber-200">Mask Legend:</span>
                       <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#e02424]" />Excluded</span>
-                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#1a70f5]" />Water</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#146bfa]" />Trusted</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#14d9eb]" />Connected</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#2ee075]" />Kept</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#ff38b8]" />Rejected</span>
                       <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#0f6624]" />Forest</span>
                       <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#75db52]" />Meadow</span>
                       <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#85942e]" />Shrub</span>
@@ -543,9 +649,21 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-medium text-slate-300">Graphics Preset</span>
                       <div className="flex items-center gap-1 rounded-lg bg-slate-900 p-0.5 border border-white/8">
+                        <button
+                          type="button"
+                          onClick={() => onQualityModeChange('auto')}
+                          title="Automatically adapts render scale, clouds, shadows, draw distance, and vegetation to hold smooth FPS"
+                          className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                            qualityMode === 'auto'
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-300 hover:bg-white/8 hover:text-white'
+                          }`}
+                        >
+                          Auto
+                        </button>
                         {(['potato', 'balanced', 'high'] as const).map((pid) => {
                           const p = QUALITY_PRESETS[pid];
-                          const active = qualityPreset === pid;
+                          const active = qualityMode === pid && qualityPreset === pid;
                           return (
                             <button
                               key={pid}
@@ -1130,40 +1248,78 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                 </div>
               )}
 
-              {activeTab === 'teleport' && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    onTeleport();
-                  }}
-                  className="space-y-2"
-                >
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <label htmlFor="coords-input" className="sr-only">
-                      Google Maps coordinates
-                    </label>
-                    <input
-                      id="coords-input"
-                      type="text"
-                      value={coordInput}
-                      onChange={(e) => onCoordInputChange(e.target.value)}
-                      placeholder="Paste lat, lon, DMS, or Google Maps URL..."
-                      className="flex-1 rounded-xl border border-white/12 bg-slate-900 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-emerald-500"
-                    >
-                      Load / Teleport
-                    </button>
-                  </div>
-                  {coordError && <p className="text-xs text-rose-400">{coordError}</p>}
-                </form>
-              )}
             </section>
           )}
         </div>
       </div>
+
+      {/* Coordinates Modal (Toggle with C) */}
+      {coordsOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="coords-dialog-title"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCoordsOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-white/12 bg-slate-950/95 p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 id="coords-dialog-title" className="flex items-center gap-2 text-sm font-semibold text-white">
+                <MapPin className="h-4 w-4 text-emerald-400" />
+                <span>Coordinates</span>
+                <span className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">C</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => setCoordsOpen(false)}
+                aria-label="Close coordinates window"
+                className="rounded-lg p-1 text-slate-400 hover:bg-white/5 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const ok = onTeleport();
+                if (ok !== false) setCoordsOpen(false);
+              }}
+              className="space-y-2.5"
+            >
+              <label htmlFor="coords-input" className="sr-only">
+                Google Maps coordinates
+              </label>
+              <input
+                ref={coordsInputRef}
+                id="coords-input"
+                type="text"
+                value={coordInput}
+                onChange={(e) => onCoordInputChange(e.target.value)}
+                placeholder="Paste lat, lon, DMS, or Google Maps URL..."
+                className="w-full rounded-xl border border-white/12 bg-slate-900 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+              />
+              {coordError && <p className="text-xs text-rose-400">{coordError}</p>}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCoordsOpen(false)}
+                  className="rounded-xl border border-white/12 px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:bg-white/5 hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-emerald-500"
+                >
+                  Load / Teleport
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Controls Guide Modal */}
       {showHelp && (
@@ -1215,9 +1371,17 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                 <span className="text-slate-400">Zoom (FOV)</span>
                 <span className="font-mono text-emerald-400">Shift + Left-Drag ↑ / ↓</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between border-b border-white/6 pb-1.5">
+                <span className="text-slate-400">Open Coordinates Window</span>
+                <span className="font-mono text-emerald-400">C</span>
+              </div>
+              <div className="flex justify-between border-b border-white/6 pb-1.5">
                 <span className="text-slate-400">Toggle Mask Debug Overlay</span>
                 <span className="font-mono text-emerald-400">F3</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Toggle Perf Debug Readout</span>
+                <span className="font-mono text-emerald-400">F4</span>
               </div>
             </div>
             <button

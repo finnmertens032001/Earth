@@ -35,6 +35,7 @@ import {
 } from './vegetationRules';
 import {
   bakeNaturalGroundWithMaskAsync,
+  getActiveGroundBakeCount,
   HEIGHT_DEFAULT_PAD,
   MACRO_DEFAULT_PAD,
   MACRO_TEXELS_PER_CHUNK,
@@ -50,6 +51,7 @@ import {
   WATER_TEXTURE_PAD,
   WaterBandCell,
 } from './waterMask';
+import { validateFallbackWaterMask } from './waterValidator';
 import {
   appendRiverRibbonToBuffers,
   BBox2D,
@@ -122,6 +124,7 @@ import {
   type AtmosphereState,
   type CloudQualityId,
   type CloudRegimeId,
+  type QualityMode,
   type QualityPresetId,
   type SkyClockMode,
   type TimePresetId,
@@ -147,8 +150,28 @@ import {
   type DynamicShadowFrustum,
   type DynamicVegDistances,
 } from './drawDistance';
+import {
+  computeChunkTexConfig,
+  getMaxTextureUpgrades,
+  shouldDowngradeChunkTextures,
+  shouldPauseTextureUpgrades,
+  TextureUpgradeQueue,
+  type TextureUpgradeEntry,
+} from './textureLod';
 
-export type { CloudQualityId, CloudRegimeId, QualityPresetId, SkyClockMode, TimePresetId, WeatherType };
+import {
+  createAutoQualityState,
+  formatAutoQualityLabel,
+  getAutoQualityConfig,
+  readBrowserMemoryBudget,
+  selectFarthestKeysToEvict,
+  stepAutoQualityGovernor,
+  type AutoQualityLevelConfig,
+  type AutoQualityState,
+  type MemoryBudget,
+} from './qualityGovernor';
+
+export type { CloudQualityId, CloudRegimeId, QualityMode, QualityPresetId, SkyClockMode, TimePresetId, WeatherType };
 
 export interface HudSnapshot {
   lat: number;
@@ -179,6 +202,28 @@ export interface HudSnapshot {
   pointerLocked: boolean;
   maskDebug: boolean;
   fovDeg: number;
+  perfDebug: boolean;
+  frameMs: number;
+  drawCalls: number;
+  triangles: number;
+  texturesInMemory: number;
+  texUpgradesInFlight: number;
+  texUpgradesQueued: number;
+  activeBakes: number;
+  tileDownloadsInFlight: number;
+  qualityMode: QualityMode;
+  autoQualityLevel: number;
+  autoQualityLabel: string;
+  memoryBudgetLow: boolean;
+  chunkTexturesResident: number;
+  chunkTexturesCap: number;
+  vegPatchesResident: number;
+  vegPatchesCap: number;
+  waterTrusted: number;
+  waterConnected: number;
+  waterKept: number;
+  waterRejected: number;
+  waterValidatorMs: number;
 }
 
 export interface EngineInitialConfig {
@@ -190,6 +235,7 @@ export interface EngineInitialConfig {
   reliefBoost: number;
   canyonCarve: number;
   vegDensity: number;
+  qualityMode?: QualityMode;
   qualityPreset: QualityPresetId;
   shadowsEnabled: boolean;
   timeHours: number;
@@ -235,11 +281,15 @@ interface ChunkData {
   natRefreshing?: boolean;
   maskTex?: THREE.DataTexture | null;
   waterBinaryMask?: Uint8Array | null;
+  waterOriginMask?: Uint8Array | null;
+  waterOriginTex?: THREE.DataTexture | null;
+  waterStats?: { trusted: number; connected: number; kept: number; rejected: number; ms: number };
   waterTex?: THREE.DataTexture | null;
   waterTexUniform?: { value: THREE.DataTexture };
   waterNeighborKey?: number;
   waterBandMask?: Uint8Array | null;
   oceanMask?: Uint8Array | null;
+  roadMask?: Uint8Array | null;
   oceanPixelCount?: number;
   oceanRevision?: number;
   waterReady?: boolean;
@@ -253,6 +303,11 @@ interface ChunkData {
   fails?: number;
   pending?: boolean;
   dead?: boolean;
+  texTier?: number;
+  bakeSize?: number;
+  texDowngraded?: boolean;
+  placeholderTex?: THREE.CanvasTexture | null;
+  texUpgrading?: boolean;
 }
 
 const OCEAN_TEX_SIZE = 768;
@@ -381,8 +436,15 @@ export class TerrainEngine {
   private reliefBoost: number;
   private canyonCarve: number;
   private vegDensity: number;
+  private qualityMode: QualityMode = 'auto';
   private qualityPreset: QualityPresetId;
+  private autoQualityState: AutoQualityState = createAutoQualityState(0);
+  private memoryBudget: MemoryBudget = readBrowserMemoryBudget();
+  private lastMemoryBudgetRefreshMs = 0;
+  private lastChunkTexturesResident = 0;
+  private shadersWarmedUp = false;
   private shadowsEnabled: boolean;
+  private softShadowsEnabled = true;
   private shadowFrustumRadius = 145;
   private shadowMapSize = 1024;
   private castShrubShadows = false;
@@ -437,6 +499,28 @@ export class TerrainEngine {
   private compositeMaterial: THREE.ShaderMaterial;
   private cloudShadowDirty = true;
   private shadowFrameCounter = 0;
+  private cloudNoiseWorker: Worker | null = null;
+  private cloudNoiseReady = false;
+  private lastShadowTargetX = 1e9;
+  private lastShadowTargetY = 1e9;
+  private lastShadowTargetZ = 1e9;
+  private lastLightDirX = 1e9;
+  private lastLightDirY = 1e9;
+  private lastLightDirZ = 1e9;
+  private lastTexLodSyncMs = 0;
+  private lastTexLodPK = '';
+  private lastTexLodZoom = 1;
+  private readonly texUpgradeQueue = new TextureUpgradeQueue();
+  private lastChunkChangeMs = 0;
+  private lastSpeedPosX = 0;
+  private lastSpeedPosY = 0;
+  private lastSpeedPosZ = 0;
+  private hasSpeedPos = false;
+  private playerSpeedMps = 0;
+  private perfDebug = false;
+  private lastFrameMs = 16.67;
+  private lastDrawCalls = 0;
+  private lastTriangles = 0;
   private cloudUniforms: {
     tSceneDepth: { value: THREE.DepthTexture };
     uShapeTex: { value: THREE.Data3DTexture };
@@ -509,6 +593,7 @@ export class TerrainEngine {
     uSunRayVis: { value: number };
     uGodRayStrength: { value: number };
     uGodRayColor: { value: THREE.Color };
+    uCloudsActive: { value: number };
   };
 
   // Player state
@@ -668,6 +753,7 @@ export class TerrainEngine {
   private readonly _scale = new THREE.Vector3();
   private readonly _lightDir = new THREE.Vector3(0.4, 0.8, 0.3).normalize();
   private readonly _sunProj = new THREE.Vector3();
+  private readonly _tmpColor = new THREE.Color();
 
   constructor(container: HTMLElement, config: EngineInitialConfig, onHudUpdate: (hud: HudSnapshot) => void) {
     this.container = container;
@@ -679,7 +765,10 @@ export class TerrainEngine {
     this.reliefBoost = config.reliefBoost;
     this.canyonCarve = config.canyonCarve;
     this.vegDensity = config.vegDensity;
-    this.qualityPreset = config.qualityPreset;
+    this.qualityMode = config.qualityMode ?? config.qualityPreset;
+    this.qualityPreset = this.qualityMode === 'auto'
+      ? getAutoQualityConfig(0).effectivePreset
+      : config.qualityPreset;
     this.shadowsEnabled = config.shadowsEnabled;
     const initialParsed = parseCoords(config.coords) || [46.6535098, 25.0293113];
     this.centerLat = initialParsed[0];
@@ -711,11 +800,27 @@ export class TerrainEngine {
     this.cloudQuality = config.cloudQuality ?? 'balanced';
 
     const preset = QUALITY_PRESETS[this.qualityPreset];
-    this.shadowFrustumRadius = preset.shadowFrustumRadius;
-    this.shadowMapSize = preset.shadowMapSize;
-    this.castShrubShadows = preset.castShrubShadows;
-    this.texAnisotropy = preset.anisotropy;
-    this.foliageUniforms.uShaderQuality.value = preset.shaderQuality;
+    if (this.qualityMode === 'auto') {
+      const autoCfg = getAutoQualityConfig(0);
+      this.renderScale = autoCfg.renderScale;
+      this.cloudQuality = autoCfg.cloudQuality;
+      this.shadowsEnabled = autoCfg.shadowsEnabled;
+      this.softShadowsEnabled = autoCfg.softShadows;
+      this.shadowMapSize = autoCfg.shadowMapSize;
+      this.drawDist = autoCfg.drawDist;
+      this.vegDensity = autoCfg.vegDensity;
+      this.shadowFrustumRadius = preset.shadowFrustumRadius;
+      this.castShrubShadows = preset.castShrubShadows;
+      this.texAnisotropy = preset.anisotropy;
+      this.foliageUniforms.uShaderQuality.value = autoCfg.shaderQuality;
+    } else {
+      this.softShadowsEnabled = preset.softShadows;
+      this.shadowFrustumRadius = preset.shadowFrustumRadius;
+      this.shadowMapSize = preset.shadowMapSize;
+      this.castShrubShadows = preset.castShrubShadows;
+      this.texAnisotropy = preset.anisotropy;
+      this.foliageUniforms.uShaderQuality.value = preset.shaderQuality;
+    }
 
     this.isSoftwareGl = detectSoftwareWebGL();
 
@@ -723,6 +828,7 @@ export class TerrainEngine {
       antialias: !this.isSoftwareGl && this.qualityPreset === 'high',
       powerPreference: 'high-performance',
     });
+    this.renderer.info.autoReset = false;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
@@ -860,9 +966,10 @@ export class TerrainEngine {
     this.vegGroup = new THREE.Group();
     this.world.add(this.vegGroup);
 
-    // Pre-baked cached 3D & 2D volumetric cloud noise volumes (generated once at startup)
-    const shapeVol = buildCloudShapeVolume3D(64);
-    this.cloudShapeTex = new THREE.Data3DTexture(shapeVol.data, shapeVol.size, shapeVol.size, shapeVol.size);
+    // Start with tiny instant placeholder cloud volumes so terrain fetching begins on frame 0;
+    // generate full 64^3/32^3/256^2/64^2 volumes asynchronously off the main thread.
+    const emptyVolData = new Uint8Array(2 * 2 * 2 * 4);
+    this.cloudShapeTex = new THREE.Data3DTexture(emptyVolData, 2, 2, 2);
     this.cloudShapeTex.format = THREE.RGBAFormat;
     this.cloudShapeTex.type = THREE.UnsignedByteType;
     this.cloudShapeTex.wrapS = THREE.RepeatWrapping;
@@ -873,8 +980,8 @@ export class TerrainEngine {
     this.cloudShapeTex.generateMipmaps = false;
     this.cloudShapeTex.needsUpdate = true;
 
-    const detailVol = buildCloudDetailVolume3D(32);
-    this.cloudDetailTex = new THREE.Data3DTexture(detailVol.data, detailVol.size, detailVol.size, detailVol.size);
+    const emptyDetailData = new Uint8Array(2 * 2 * 2 * 4);
+    this.cloudDetailTex = new THREE.Data3DTexture(emptyDetailData, 2, 2, 2);
     this.cloudDetailTex.format = THREE.RGBAFormat;
     this.cloudDetailTex.type = THREE.UnsignedByteType;
     this.cloudDetailTex.wrapS = THREE.RepeatWrapping;
@@ -885,8 +992,8 @@ export class TerrainEngine {
     this.cloudDetailTex.generateMipmaps = false;
     this.cloudDetailTex.needsUpdate = true;
 
-    const weatherMap = buildCloudWeatherMap2D(256);
-    this.cloudWeatherTex = new THREE.DataTexture(weatherMap.data, weatherMap.size, weatherMap.size, THREE.RGBAFormat);
+    const emptyWeatherData = new Uint8Array(2 * 2 * 4);
+    this.cloudWeatherTex = new THREE.DataTexture(emptyWeatherData, 2, 2, THREE.RGBAFormat);
     this.cloudWeatherTex.wrapS = THREE.RepeatWrapping;
     this.cloudWeatherTex.wrapT = THREE.RepeatWrapping;
     this.cloudWeatherTex.minFilter = THREE.LinearFilter;
@@ -894,8 +1001,8 @@ export class TerrainEngine {
     this.cloudWeatherTex.generateMipmaps = false;
     this.cloudWeatherTex.needsUpdate = true;
 
-    const blueNoise = buildCloudBlueNoise2D(64);
-    this.cloudBlueNoiseTex = new THREE.DataTexture(blueNoise.data, blueNoise.size, blueNoise.size, THREE.RGBAFormat);
+    const emptyBlueData = new Uint8Array([128, 128, 128, 255, 64, 192, 64, 255, 192, 64, 192, 255, 96, 160, 96, 255]);
+    this.cloudBlueNoiseTex = new THREE.DataTexture(emptyBlueData, 2, 2, THREE.RGBAFormat);
     this.cloudBlueNoiseTex.wrapS = THREE.RepeatWrapping;
     this.cloudBlueNoiseTex.wrapT = THREE.RepeatWrapping;
     this.cloudBlueNoiseTex.minFilter = THREE.NearestFilter;
@@ -1004,6 +1111,7 @@ export class TerrainEngine {
       uSunRayVis: { value: 0 },
       uGodRayStrength: { value: 0 },
       uGodRayColor: { value: new THREE.Color(0xffdfa8) },
+      uCloudsActive: { value: 0 },
     };
 
     this.postQuadGeo = new THREE.PlaneGeometry(2, 2);
@@ -1354,7 +1462,150 @@ export class TerrainEngine {
 
     const parsed = parseCoords(config.coords) || [46.6535098, 25.0293113];
     this.load(parsed[0], parsed[1]);
+    this.initCloudNoiseAsync();
     this.scheduleNextTick();
+  }
+
+  private initCloudNoiseAsync(): void {
+    const applyVolumes = (
+      shapeSize: number,
+      shapeData: Uint8Array,
+      detailSize: number,
+      detailData: Uint8Array,
+      weatherSize: number,
+      weatherData: Uint8Array,
+      blueSize: number,
+      blueData: Uint8Array
+    ) => {
+      if (this.disposed) return;
+
+      const oldShape = this.cloudShapeTex;
+      const shapeTex = new THREE.Data3DTexture(shapeData, shapeSize, shapeSize, shapeSize);
+      shapeTex.format = THREE.RGBAFormat;
+      shapeTex.type = THREE.UnsignedByteType;
+      shapeTex.wrapS = THREE.RepeatWrapping;
+      shapeTex.wrapT = THREE.RepeatWrapping;
+      shapeTex.wrapR = THREE.RepeatWrapping;
+      shapeTex.minFilter = THREE.LinearFilter;
+      shapeTex.magFilter = THREE.LinearFilter;
+      shapeTex.generateMipmaps = false;
+      shapeTex.needsUpdate = true;
+      this.cloudShapeTex = shapeTex;
+      this.cloudUniforms.uShapeTex.value = shapeTex;
+      oldShape.dispose();
+
+      const oldDetail = this.cloudDetailTex;
+      const detailTex = new THREE.Data3DTexture(detailData, detailSize, detailSize, detailSize);
+      detailTex.format = THREE.RGBAFormat;
+      detailTex.type = THREE.UnsignedByteType;
+      detailTex.wrapS = THREE.RepeatWrapping;
+      detailTex.wrapT = THREE.RepeatWrapping;
+      detailTex.wrapR = THREE.RepeatWrapping;
+      detailTex.minFilter = THREE.LinearFilter;
+      detailTex.magFilter = THREE.LinearFilter;
+      detailTex.generateMipmaps = false;
+      detailTex.needsUpdate = true;
+      this.cloudDetailTex = detailTex;
+      this.cloudUniforms.uDetailTex.value = detailTex;
+      oldDetail.dispose();
+
+      const oldWeather = this.cloudWeatherTex;
+      const weatherTex = new THREE.DataTexture(weatherData, weatherSize, weatherSize, THREE.RGBAFormat);
+      weatherTex.wrapS = THREE.RepeatWrapping;
+      weatherTex.wrapT = THREE.RepeatWrapping;
+      weatherTex.minFilter = THREE.LinearFilter;
+      weatherTex.magFilter = THREE.LinearFilter;
+      weatherTex.generateMipmaps = false;
+      weatherTex.needsUpdate = true;
+      this.cloudWeatherTex = weatherTex;
+      this.cloudUniforms.uWeatherTex.value = weatherTex;
+      oldWeather.dispose();
+
+      const oldBlue = this.cloudBlueNoiseTex;
+      const blueTex = new THREE.DataTexture(blueData, blueSize, blueSize, THREE.RGBAFormat);
+      blueTex.wrapS = THREE.RepeatWrapping;
+      blueTex.wrapT = THREE.RepeatWrapping;
+      blueTex.minFilter = THREE.NearestFilter;
+      blueTex.magFilter = THREE.NearestFilter;
+      blueTex.generateMipmaps = false;
+      blueTex.needsUpdate = true;
+      this.cloudBlueNoiseTex = blueTex;
+      this.cloudUniforms.uBlueNoiseTex.value = blueTex;
+      this.compositeUniforms.uBlueNoiseTex.value = blueTex;
+      oldBlue.dispose();
+
+      this.cloudNoiseReady = true;
+      this.cloudShadowDirty = true;
+    };
+
+    const runSyncFallback = () => {
+      if (this.disposed) return;
+      const shape = buildCloudShapeVolume3D(64);
+      const detail = buildCloudDetailVolume3D(32);
+      const weather = buildCloudWeatherMap2D(256);
+      const blue = buildCloudBlueNoise2D(64);
+      applyVolumes(shape.size, shape.data, detail.size, detail.data, weather.size, weather.data, blue.size, blue.data);
+    };
+
+    if (typeof Worker === 'undefined') {
+      window.setTimeout(runSyncFallback, 60);
+      return;
+    }
+
+    try {
+      const worker = new Worker(new URL('./cloudNoiseWorker.ts', import.meta.url), { type: 'module' });
+      this.cloudNoiseWorker = worker;
+      worker.onmessage = (
+        e: MessageEvent<{
+          shapeSize?: number;
+          shapeBuffer?: ArrayBuffer;
+          detailSize?: number;
+          detailBuffer?: ArrayBuffer;
+          weatherSize?: number;
+          weatherBuffer?: ArrayBuffer;
+          blueNoiseSize?: number;
+          blueNoiseBuffer?: ArrayBuffer;
+          error?: string;
+        }>
+      ) => {
+        worker.terminate();
+        if (this.cloudNoiseWorker === worker) this.cloudNoiseWorker = null;
+        if (this.disposed) return;
+        const d = e.data;
+        if (
+          d.shapeBuffer && d.shapeSize &&
+          d.detailBuffer && d.detailSize &&
+          d.weatherBuffer && d.weatherSize &&
+          d.blueNoiseBuffer && d.blueNoiseSize
+        ) {
+          applyVolumes(
+            d.shapeSize,
+            new Uint8Array(d.shapeBuffer),
+            d.detailSize,
+            new Uint8Array(d.detailBuffer),
+            d.weatherSize,
+            new Uint8Array(d.weatherBuffer),
+            d.blueNoiseSize,
+            new Uint8Array(d.blueNoiseBuffer)
+          );
+        } else {
+          runSyncFallback();
+        }
+      };
+      worker.onerror = () => {
+        worker.terminate();
+        if (this.cloudNoiseWorker === worker) this.cloudNoiseWorker = null;
+        runSyncFallback();
+      };
+      worker.postMessage({
+        shapeSize: 64,
+        detailSize: 32,
+        weatherSize: 256,
+        blueNoiseSize: 64,
+      });
+    } catch {
+      window.setTimeout(runSyncFallback, 60);
+    }
   }
 
   private bindEvents(): void {
@@ -1538,6 +1789,9 @@ export class TerrainEngine {
     } else if (e.code === 'F3') {
       e.preventDefault();
       this.toggleMaskDebug();
+    } else if (e.code === 'F4') {
+      e.preventDefault();
+      this.togglePerfDebug();
     }
   };
 
@@ -1682,6 +1936,8 @@ export class TerrainEngine {
   public setNaturalGround(enabled: boolean): void {
     if (this.naturalGround === enabled) return;
     this.naturalGround = enabled;
+    this.texUpgradeQueue.clear();
+    this.lastTexLodPK = '';
     if (!this.ready) return;
 
     const g = this.gen;
@@ -1761,10 +2017,23 @@ export class TerrainEngine {
     this.load(lat, lon);
   }
 
+  public setQualityMode(mode: QualityMode): void {
+    if (mode === 'auto') {
+      this.qualityMode = 'auto';
+      this.autoQualityState = createAutoQualityState(0);
+      this.applyAutoQualityLevel(getAutoQualityConfig(0));
+      this.emitHud(true);
+      return;
+    }
+    this.setQualityPreset(mode);
+  }
+
   public setQualityPreset(presetId: QualityPresetId): void {
+    this.qualityMode = presetId;
     this.qualityPreset = presetId;
     const preset = QUALITY_PRESETS[presetId];
     this.shadowsEnabled = preset.shadowsEnabled;
+    this.softShadowsEnabled = preset.softShadows;
     this.shadowFrustumRadius = preset.shadowFrustumRadius;
     this.castShrubShadows = preset.castShrubShadows;
     this.texAnisotropy = preset.anisotropy;
@@ -1778,11 +2047,16 @@ export class TerrainEngine {
 
     this.handleResize();
 
+    const p = this.pChunk();
     for (const c of this.chunks.values()) {
       const mat = c.mesh?.material as THREE.MeshLambertMaterial | undefined;
       if (mat?.map) {
-        mat.map.anisotropy = Math.min(this.texAnisotropy, this.renderer.capabilities.getMaxAnisotropy());
-        mat.map.needsUpdate = true;
+        const d = Math.max(Math.abs(c.x - p[0]), Math.abs(c.y - p[1]));
+        const nextAniso = this.getAnisotropyForDistance(d, c);
+        if (mat.map.anisotropy !== nextAniso) {
+          mat.map.anisotropy = nextAniso;
+          mat.map.needsUpdate = true;
+        }
       }
     }
 
@@ -1793,12 +2067,61 @@ export class TerrainEngine {
       this.updateSunShadowFrustum();
       this.updateVegetationPatches();
     }
+    this.emitHud(true);
+  }
+
+  private applyAutoQualityLevel(cfg: AutoQualityLevelConfig): void {
+    const prevDrawDist = this.drawDist;
+    const prevVegDensity = this.vegDensity;
+    const prevCloudQuality = this.cloudQuality;
+    const prevRenderScale = this.renderScale;
+
+    this.qualityPreset = cfg.effectivePreset;
+    const preset = QUALITY_PRESETS[cfg.effectivePreset];
+    this.shadowFrustumRadius = preset.shadowFrustumRadius;
+    this.castShrubShadows = preset.castShrubShadows;
+    this.texAnisotropy = preset.anisotropy;
+    this.renderScale = cfg.renderScale;
+    this.shadowsEnabled = cfg.shadowsEnabled;
+    this.softShadowsEnabled = cfg.softShadows;
+    this.drawDist = cfg.drawDist;
+    this.vegDensity = cfg.vegDensity;
+
+    this.terrainUniforms.uShaderQuality.value = cfg.shaderQuality;
+    this.foliageUniforms.uShaderQuality.value = cfg.shaderQuality;
+    this.skyUniforms.uShaderQuality.value = cfg.shaderQuality;
+    this.starUniforms.uShaderQuality.value = cfg.shaderQuality;
+    this.starPoints.geometry.setDrawRange(0, preset.maxStars);
+
+    if (prevCloudQuality !== cfg.cloudQuality) {
+      this.setCloudQuality(cfg.cloudQuality);
+    } else if (prevRenderScale !== cfg.renderScale) {
+      this.handleResize();
+    }
+
+    this.applyShadowConfig(cfg.shadowMapSize, cfg.softShadows);
+    this.applyDynamicFoliageFades(true);
+
+    if (prevVegDensity !== cfg.vegDensity) {
+      this.applyVegDensity();
+    }
+    if (prevDrawDist !== cfg.drawDist && this.ready) {
+      this.updateChunks();
+    }
+    this.vegScanPending = true;
+    if (this.ready) {
+      this.updateSunShadowFrustum();
+      this.updateVegetationPatches();
+    }
+    this.emitHud(true);
   }
 
   public setShadowsEnabled(enabled: boolean): void {
     this.shadowsEnabled = enabled;
     const preset = QUALITY_PRESETS[this.qualityPreset];
-    this.applyShadowConfig(preset.shadowMapSize, preset.softShadows);
+    const targetMapSize = this.qualityMode === 'auto' ? this.shadowMapSize : preset.shadowMapSize;
+    const targetSoft = this.qualityMode === 'auto' ? this.softShadowsEnabled : preset.softShadows;
+    this.applyShadowConfig(targetMapSize, targetSoft);
     if (this.ready) {
       this.updateSunShadowFrustum();
     }
@@ -2028,6 +2351,15 @@ export class TerrainEngine {
 
   public toggleMaskDebug(): void {
     this.setMaskDebug(!this.maskDebug);
+  }
+
+  public setPerfDebug(enabled: boolean): void {
+    this.perfDebug = enabled;
+    this.emitHud(true);
+  }
+
+  public togglePerfDebug(): void {
+    this.setPerfDebug(!this.perfDebug);
   }
 
   public captureSnapshot(): string {
@@ -3372,6 +3704,7 @@ export class TerrainEngine {
         uniform float uSunRayVis;
         uniform float uGodRayStrength;
         uniform vec3 uGodRayColor;
+        uniform float uCloudsActive;
         varying vec2 vUv;
 
         float linearizeDepth(float rawD) {
@@ -3381,6 +3714,17 @@ export class TerrainEngine {
 
         void main() {
           vec4 sceneCol = texture2D(tSceneColor, vUv);
+          vec2 bnUv = (floor(gl_FragCoord.xy) + 0.5) / 64.0;
+          vec2 bn = texture2D(uBlueNoiseTex, bnUv).rg;
+
+          if (uCloudsActive < 0.5) {
+            gl_FragColor = vec4(sceneCol.rgb, 1.0);
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+            gl_FragColor.rgb += (bn.r + bn.g - 1.0) * (1.15 / 255.0);
+            return;
+          }
+
           float centerD = texture2D(tSceneDepth, vUv).r;
           float centerZ = linearizeDepth(centerD);
 
@@ -3404,9 +3748,6 @@ export class TerrainEngine {
           vec4 cloudSample = cloudSum / max(1e-4, wSum);
           vec3 cloudRadiance = cloudSample.rgb;
           float cloudT = clamp(cloudSample.a, 0.0, 1.0);
-
-          vec2 bnUv = (floor(gl_FragCoord.xy) + 0.5) / 64.0;
-          vec2 bn = texture2D(uBlueNoiseTex, bnUv).rg;
 
           // Screen-space crepuscular sunbeams: 28 blue-noise-jittered radial taps with crisp ray contrast
           vec3 shaftsCol = vec3(0.0);
@@ -3500,13 +3841,30 @@ export class TerrainEngine {
       this.sunLight.shadow.camera.updateProjectionMatrix();
     }
 
-    this.sunLight.target.position.set(next.targetX, next.targetY, next.targetZ);
-    this.sunLight.position.set(
-      next.targetX + this._lightDir.x * next.lightDistance,
-      next.targetY + this._lightDir.y * next.lightDistance,
-      next.targetZ + this._lightDir.z * next.lightDistance
-    );
-    this.sunLight.target.updateMatrixWorld();
+    const targetChanged =
+      next.targetX !== this.lastShadowTargetX ||
+      next.targetY !== this.lastShadowTargetY ||
+      next.targetZ !== this.lastShadowTargetZ;
+    const dirChanged =
+      this._lightDir.x !== this.lastLightDirX ||
+      this._lightDir.y !== this.lastLightDirY ||
+      this._lightDir.z !== this.lastLightDirZ;
+
+    if (projChanged || targetChanged || dirChanged) {
+      this.lastShadowTargetX = next.targetX;
+      this.lastShadowTargetY = next.targetY;
+      this.lastShadowTargetZ = next.targetZ;
+      this.lastLightDirX = this._lightDir.x;
+      this.lastLightDirY = this._lightDir.y;
+      this.lastLightDirZ = this._lightDir.z;
+      this.sunLight.target.position.set(next.targetX, next.targetY, next.targetZ);
+      this.sunLight.position.set(
+        next.targetX + this._lightDir.x * next.lightDistance,
+        next.targetY + this._lightDir.y * next.lightDistance,
+        next.targetZ + this._lightDir.z * next.lightDistance
+      );
+      this.sunLight.target.updateMatrixWorld();
+    }
   }
 
   private createParticles(type: WeatherType): void {
@@ -3579,7 +3937,7 @@ export class TerrainEngine {
   }
 
   private async fetchImage(url: string): Promise<HTMLImageElement | null> {
-    while (this.inflightImgs >= 12) {
+    while (this.inflightImgs >= 24) {
       await new Promise<void>((r) => this.imgWaiters.push(r));
     }
     this.inflightImgs++;
@@ -3628,10 +3986,11 @@ export class TerrainEngine {
   private terrainMaterial(
     map: THREE.Texture,
     maskTex?: THREE.DataTexture | null,
-    waterTexUniform?: { value: THREE.DataTexture } | null
+    waterTexUniform?: { value: THREE.DataTexture } | null,
+    waterOriginTex?: THREE.DataTexture | null
   ): THREE.MeshLambertMaterial {
     const m = new THREE.MeshLambertMaterial({ map, side: THREE.FrontSide });
-    m.customProgramCacheKey = () => 'terrain-shader-v10';
+    m.customProgramCacheKey = () => 'terrain-shader-v11';
     m.onBeforeCompile = (sh) => {
       sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
       sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
@@ -3639,6 +3998,7 @@ export class TerrainEngine {
       sh.uniforms.uOceanActive = this.terrainUniforms.uOceanActive;
       sh.uniforms.uZoomScale = this.terrainUniforms.uZoomScale;
       sh.uniforms.uMaskTex = { value: maskTex ?? this.dummyMaskTex };
+      sh.uniforms.uWaterOriginTex = { value: waterOriginTex ?? this.dummyMaskTex };
       sh.uniforms.uWaterTex = waterTexUniform ?? { value: this.dummyDryWaterTex };
       sh.uniforms.uWaterNormalTex = this.waterUniforms.uWaterNormalTex;
       sh.uniforms.uTime = this.waterUniforms.uTime;
@@ -3676,6 +4036,7 @@ export class TerrainEngine {
           varying vec2 vMaskUv;
           uniform sampler2D noiseTex;
           uniform sampler2D uMaskTex;
+          uniform sampler2D uWaterOriginTex;
           uniform sampler2D uWaterTex;
           uniform sampler2D uWaterNormalTex;
           uniform float uShaderQuality;
@@ -3730,9 +4091,14 @@ export class TerrainEngine {
         )
         .replace(
           '#include <map_fragment>',
-          `#include <map_fragment>
-          float camD = length(vWP - cameraPosition);
+          `float camD = length(vWP - cameraPosition);
           float zoomS = max(1.0, uZoomScale);
+          // Dynamic texture LOD bias: very far terrain samples lower mip levels while mesh geometry stays full LOD
+          float farTexBias = smoothstep(720.0 * zoomS, 2800.0 * zoomS, camD) * 2.2;
+          #ifdef USE_MAP
+            vec4 sampledDiffuseColor = texture2D( map, vMapUv, farTexBias );
+            diffuseColor *= sampledDiffuseColor;
+          #endif
           float dm = 1.0 - smoothstep(150.0 * zoomS, 720.0 * zoomS, camD);
           float vNy = vWNorm.y;
           float waterSdf = 0.0;
@@ -3775,9 +4141,11 @@ export class TerrainEngine {
                 float nn = n0 * 0.45 + n1 * 0.30 + n2 * 0.25;
                 diffuseColor.rgb *= mix(1.0, 0.58 + 0.84 * nn, dm);
 
-                vec2 rp = vec2(vWP.x + vWP.z, vWP.y);
-                float rn = texture2D(noiseTex, rp * vec2(0.08, 0.05)).r * 0.5 + texture2D(noiseTex, rp * vec2(0.25, 0.12)).r * 0.3 + texture2D(noiseTex, rp * vec2(0.9, 0.6)).r * 0.2;
-                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.50, 0.47, 0.42) * (0.42 + 0.96 * rn) * (0.55 + 1.9 * lum), rockA * (0.6 + 0.4 * dm));
+                if (rockA > 0.01) {
+                  vec2 rp = vec2(vWP.x + vWP.z, vWP.y);
+                  float rn = texture2D(noiseTex, rp * vec2(0.08, 0.05)).r * 0.5 + texture2D(noiseTex, rp * vec2(0.25, 0.12)).r * 0.3 + texture2D(noiseTex, rp * vec2(0.9, 0.6)).r * 0.2;
+                  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.50, 0.47, 0.42) * (0.42 + 0.96 * rn) * (0.55 + 1.9 * lum), rockA * (0.6 + 0.4 * dm));
+                }
 
                 // High preset: micro-bump relief against sun direction
                 if (uShaderQuality > 1.5) {
@@ -3787,7 +4155,7 @@ export class TerrainEngine {
                   float bumpLight = clamp(dot(bumpN, uSunDir), 0.15, 1.25) / max(0.25, clamp(dot(vWNorm, uSunDir), 0.15, 1.25));
                   diffuseColor.rgb *= mix(1.0, clamp(bumpLight, 0.75, 1.25), dm * 0.7);
                 }
-              } else {
+              } else if (rockA > 0.01) {
                 diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.45, 0.42, 0.38) * (0.55 + 1.9 * lum), rockA * 0.6);
               }
 
@@ -3797,8 +4165,15 @@ export class TerrainEngine {
           }
 
           if (uMaskDebug > 0.5) {
-            float maskId = floor(texture2D(uMaskTex, clamp(vMaskUv, 0.0, 1.0)).r * 255.0 + 0.5);
-            diffuseColor.rgb = mix(diffuseColor.rgb, maskIdToColor(maskId), 0.74);
+            vec2 mUv = clamp(vMaskUv, 0.0, 1.0);
+            float maskId = floor(texture2D(uMaskTex, mUv).r * 255.0 + 0.5);
+            float wOrigin = floor(texture2D(uWaterOriginTex, mUv).r * 255.0 + 0.5);
+            vec3 dbgCol = maskIdToColor(maskId);
+            if (wOrigin > 0.5 && wOrigin < 1.5) dbgCol = vec3(0.08, 0.42, 0.98);      // Trusted water
+            else if (wOrigin >= 1.5 && wOrigin < 2.5) dbgCol = vec3(0.08, 0.85, 0.92); // Connected fallback
+            else if (wOrigin >= 2.5 && wOrigin < 3.5) dbgCol = vec3(0.18, 0.88, 0.46); // Validated kept
+            else if (wOrigin >= 3.5) dbgCol = vec3(1.0, 0.22, 0.72);                   // Validated rejected
+            diffuseColor.rgb = mix(diffuseColor.rgb, dbgCol, 0.74);
           }`
         )
         .replace(
@@ -4944,12 +5319,12 @@ export class TerrainEngine {
     this.totalVegCount = total;
   }
 
-  private estimateNormalY(x: number, z: number, centerH: number): number {
+  private estimateNormalY(x: number, z: number, centerH: number, hint?: ChunkData): number {
     const step = 3.0;
-    const hx1 = this.heightAt(x + step, z) ?? centerH;
-    const hx0 = this.heightAt(x - step, z) ?? centerH;
-    const hz1 = this.heightAt(x, z + step) ?? centerH;
-    const hz0 = this.heightAt(x, z - step) ?? centerH;
+    const hx1 = this.heightAt(x + step, z, hint) ?? centerH;
+    const hx0 = this.heightAt(x - step, z, hint) ?? centerH;
+    const hz1 = this.heightAt(x, z + step, hint) ?? centerH;
+    const hz0 = this.heightAt(x, z - step, hint) ?? centerH;
     const dx = (hx1 - hx0) / (2 * step);
     const dz = (hz1 - hz0) / (2 * step);
     return 1 / Math.sqrt(dx * dx + 1 + dz * dz);
@@ -4997,7 +5372,9 @@ export class TerrainEngine {
       yaw: number;
       tiltX: number;
       tiltZ: number;
-      color: THREE.Color;
+      cr: number;
+      cg: number;
+      cb: number;
       prio: number;
     };
 
@@ -5015,6 +5392,11 @@ export class TerrainEngine {
 
     let minY = Infinity;
     let maxY = -Infinity;
+    const invCs = 1 / this.cs;
+    const tmpCol = this._tmpColor;
+    let lastCx = 1e9;
+    let lastCz = 1e9;
+    let lastCh: ChunkData | undefined;
 
     // 1. Trees, cacti, palms, shrubs & boulders inside this 320m x 320m patch (sampled at max 2.2x density)
     const CELL_TREE = 11.4;
@@ -5029,11 +5411,18 @@ export class TerrainEngine {
         const z = (gz + 0.1 + hash2(gz + 7919, gx + 104729) * 0.8) * CELL_TREE;
         if (x < x0 || x >= x1 || z < z0 || z >= z1) continue;
 
-        const c = this.chunks.get(`${Math.floor(x / this.cs) + this.tx0},${Math.floor(z / this.cs) + this.ty0}`);
+        const cxi = Math.floor(x * invCs) + this.tx0;
+        const czi = Math.floor(z * invCs) + this.ty0;
+        if (cxi !== lastCx || czi !== lastCz) {
+          lastCx = cxi;
+          lastCz = czi;
+          lastCh = this.chunks.get(`${cxi},${czi}`);
+        }
+        const c = lastCh;
         if (!c || !c.mask || !c.waterReady) continue;
 
-        const u = clamp((x - (c.x - this.tx0) * this.cs) / this.cs, 0, 0.9999);
-        const v = clamp((z - (c.y - this.ty0) * this.cs) / this.cs, 0, 0.9999);
+        const u = clamp((x - (c.x - this.tx0) * this.cs) * invCs, 0, 0.9999);
+        const v = clamp((z - (c.y - this.ty0) * this.cs) * invCs, 0, 0.9999);
         const mIdx = ((v * MASK_SIZE) | 0) * MASK_SIZE + ((u * MASK_SIZE) | 0);
         const biome = c.mask[mIdx] as BiomeCell;
         if (biome === BiomeCell.Excluded || biome === BiomeCell.Water) continue;
@@ -5055,7 +5444,7 @@ export class TerrainEngine {
           waterEdgeDistM = Math.min(waterEdgeDistM, 1.0);
         }
         if (waterEdgeDistM <= 0) continue;
-        const ny = this.estimateNormalY(x, z, y);
+        const ny = this.estimateNormalY(x, z, y, c);
         const decision = chooseVegetationAt(
           gx,
           gz,
@@ -5073,8 +5462,7 @@ export class TerrainEngine {
         if (!decision || !decision.species || decision.species === 'grass') continue;
 
         const sink = decision.species === 'rock' ? 0.25 * decision.scale : 0.32 * decision.scale;
-        const col = new THREE.Color();
-        col.setHSL(0.28 + decision.hueShift, 0.08 + decision.satShift * 0.16, 0.94 + decision.lightShift * 0.18);
+        tmpCol.setHSL(0.28 + decision.hueShift, 0.08 + decision.satShift * 0.16, 0.94 + decision.lightShift * 0.18);
 
         buckets[decision.species].push({
           x,
@@ -5084,7 +5472,9 @@ export class TerrainEngine {
           yaw: decision.yaw,
           tiltX: decision.tiltX,
           tiltZ: decision.tiltZ,
-          color: col,
+          cr: tmpCol.r,
+          cg: tmpCol.g,
+          cb: tmpCol.b,
           prio: hash2(gx * 37 + 11, gz * 53 + 23),
         });
       }
@@ -5104,11 +5494,18 @@ export class TerrainEngine {
           const z = (gz + hash2(gz + 12289, gx + 16381)) * CELL_NEAR;
           if (x < x0 || x >= x1 || z < z0 || z >= z1) continue;
 
-          const c = this.chunks.get(`${Math.floor(x / this.cs) + this.tx0},${Math.floor(z / this.cs) + this.ty0}`);
+          const cxi = Math.floor(x * invCs) + this.tx0;
+          const czi = Math.floor(z * invCs) + this.ty0;
+          if (cxi !== lastCx || czi !== lastCz) {
+            lastCx = cxi;
+            lastCz = czi;
+            lastCh = this.chunks.get(`${cxi},${czi}`);
+          }
+          const c = lastCh;
           if (!c || !c.mask || !c.waterReady) continue;
 
-          const u = clamp((x - (c.x - this.tx0) * this.cs) / this.cs, 0, 0.9999);
-          const v = clamp((z - (c.y - this.ty0) * this.cs) / this.cs, 0, 0.9999);
+          const u = clamp((x - (c.x - this.tx0) * this.cs) * invCs, 0, 0.9999);
+          const v = clamp((z - (c.y - this.ty0) * this.cs) * invCs, 0, 0.9999);
           const mIdx = ((v * MASK_SIZE) | 0) * MASK_SIZE + ((u * MASK_SIZE) | 0);
           const biome = c.mask[mIdx] as BiomeCell;
           if (biome === BiomeCell.Excluded || biome === BiomeCell.Water || biome === BiomeCell.Rock) continue;
@@ -5118,7 +5515,7 @@ export class TerrainEngine {
 
           const y = this.heightAt(x, z, c);
           if (y === null) continue;
-          const ny = this.estimateNormalY(x, z, y);
+          const ny = this.estimateNormalY(x, z, y, c);
           if (ny < 0.72) continue;
 
           const rawY = c.H ? triH(c.H, u * 255, v * 255) : y;
@@ -5146,10 +5543,9 @@ export class TerrainEngine {
           if (y < minY) minY = y;
           if (y > maxY) maxY = y;
 
-          const col = new THREE.Color();
           const r2 = hash2(gx + 333, gz + 999);
           const hueBase = biome === BiomeCell.AridScrub ? 0.14 : isShoreBand ? 0.27 : 0.25;
-          col.setHSL(hueBase + (r2 - 0.5) * 0.08, 0.12 + r * 0.08, 0.92 + (r2 - 0.5) * 0.12);
+          tmpCol.setHSL(hueBase + (r2 - 0.5) * 0.08, 0.12 + r * 0.08, 0.92 + (r2 - 0.5) * 0.12);
 
           buckets.grass.push({
             x,
@@ -5159,7 +5555,9 @@ export class TerrainEngine {
             yaw: r * Math.PI * 2,
             tiltX: (r - 0.5) * 0.12,
             tiltZ: (r2 - 0.5) * 0.12,
-            color: col,
+            cr: tmpCol.r,
+            cg: tmpCol.g,
+            cb: tmpCol.b,
             prio: hash2(gx * 71 + 7, gz * 97 + 13),
           });
         }
@@ -5190,7 +5588,8 @@ export class TerrainEngine {
         this._scale.setScalar(item.scale);
         this._mat4.compose(this._pos, this._quat, this._scale);
         mesh.setMatrixAt(k, this._mat4);
-        mesh.setColorAt(k, item.color);
+        tmpCol.setRGB(item.cr, item.cg, item.cb);
+        mesh.setColorAt(k, tmpCol);
       }
 
       const inShadow =
@@ -5323,10 +5722,13 @@ export class TerrainEngine {
 
     let builtCount = 0;
     const maxPerFrame = d.maxPatchesPerFrame;
+    const budgetMs = 6.5;
+    const buildStart = performance.now();
     if (needed.length) {
       needed.sort((a, b) => a.score - b.score);
       for (const item of needed) {
         if (builtCount >= maxPerFrame) break;
+        if (builtCount > 0 && performance.now() - buildStart >= budgetMs) break;
         const patch = this.vegPatches.get(item.key);
         if (!patch) continue;
         if (this.buildVegPatch(patch, item.wantGrass)) {
@@ -5340,6 +5742,29 @@ export class TerrainEngine {
     for (const [key, patch] of this.vegPatches.entries()) {
       const d2 = (patch.centerX - px0) ** 2 + (patch.centerZ - pz0) ** 2;
       if (d2 > d.keepRadius ** 2) {
+        this.disposePatchMeshes(patch);
+        this.vegPatches.delete(key);
+        removed = true;
+      }
+    }
+
+    // Enforce memory-budget cap on vegetation patches, evicting farthest first.
+    if (this.vegPatches.size > this.memoryBudget.maxVegPatches) {
+      const patchEntries: Array<{ key: string; dist: number }> = [];
+      for (const [key, patch] of this.vegPatches.entries()) {
+        patchEntries.push({
+          key,
+          dist: Math.hypot(patch.centerX - px0, patch.centerZ - pz0),
+        });
+      }
+      const evictKeys = selectFarthestKeysToEvict(
+        patchEntries,
+        this.memoryBudget.maxVegPatches,
+        PATCH_SIZE * 1.1
+      );
+      for (const key of evictKeys) {
+        const patch = this.vegPatches.get(key);
+        if (!patch) continue;
         this.disposePatchMeshes(patch);
         this.vegPatches.delete(key);
         removed = true;
@@ -5405,11 +5830,355 @@ export class TerrainEngine {
     }
   }
 
-  private makeGroundTexture(canvas: HTMLCanvasElement): THREE.CanvasTexture {
+  private isChunkInViewCone(c: ChunkData): boolean {
+    const cx = (c.x + 0.5 - this.tx0) * this.cs;
+    const cz = (c.y + 0.5 - this.ty0) * this.cs;
+    return isPointInHorizontalViewCone(
+      this.player.pos.x,
+      this.player.pos.z,
+      this.player.yaw,
+      this.cameraFov,
+      this.camera.aspect,
+      cx,
+      cz,
+      this.cs * 0.78
+    );
+  }
+
+  private getAnisotropyForDistance(d: number, c?: ChunkData): number {
+    const maxCap = Math.min(this.texAnisotropy, this.renderer.capabilities.getMaxAnisotropy());
+    if (maxCap <= 1) return 1;
+    let effD = d;
+    const zoom = this.getZoomFactor();
+    if (c && zoom > 1.15 && d > 1 && this.isChunkInViewCone(c)) {
+      effD = d / Math.min(zoom, 4.5);
+    }
+    if (effD <= 1) return maxCap;
+    if (effD <= 2) return Math.min(maxCap, 4);
+    if (effD <= 3) return Math.min(maxCap, 2);
+    return 1;
+  }
+
+  private makeGroundTexture(canvas: HTMLCanvasElement, chunkDist = 0, c?: ChunkData): THREE.CanvasTexture {
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = Math.min(this.texAnisotropy, this.renderer.capabilities.getMaxAnisotropy());
+    tex.anisotropy = this.getAnisotropyForDistance(chunkDist, c);
     return tex;
+  }
+
+  /**
+   * Disposes heavy natTex / satTex / satCanvas backing buffers for far chunks so memory
+   * stays bounded during flight, leaving a tiny 16x16 color placeholder on the mesh.
+   */
+  private downgradeChunkTextures(c: ChunkData): void {
+    if (c.dead || (!c.natTex && !c.satTex && !c.satCanvas)) return;
+    if (c.texUpgrading) return;
+
+    const activeSrc: HTMLCanvasElement | undefined =
+      this.naturalGround && c.natTex
+        ? (c.natTex.image as HTMLCanvasElement | undefined)
+        : c.satCanvas ?? (c.satTex?.image as HTMLCanvasElement | undefined);
+
+    if (c.mesh && activeSrc) {
+      const tiny = document.createElement('canvas');
+      tiny.width = tiny.height = 16;
+      const tCtx = tiny.getContext('2d');
+      if (tCtx) {
+        try {
+          tCtx.drawImage(activeSrc, 0, 0, 16, 16);
+        } catch {
+          tCtx.fillStyle = '#3d4a32';
+          tCtx.fillRect(0, 0, 16, 16);
+        }
+      }
+      const placeholder = new THREE.CanvasTexture(tiny);
+      placeholder.colorSpace = THREE.SRGBColorSpace;
+      placeholder.generateMipmaps = false;
+      placeholder.minFilter = THREE.LinearFilter;
+      placeholder.magFilter = THREE.LinearFilter;
+      placeholder.anisotropy = 1;
+      placeholder.needsUpdate = true;
+
+      const prevPlaceholder = c.placeholderTex;
+      c.placeholderTex = placeholder;
+      const mat = c.mesh.material as THREE.MeshLambertMaterial;
+      mat.map = placeholder;
+      mat.needsUpdate = true;
+      if (prevPlaceholder) prevPlaceholder.dispose();
+    }
+
+    if (c.natTex) {
+      c.natTex.dispose();
+      c.natTex = null;
+    }
+    if (c.satTex) {
+      c.satTex.dispose();
+      c.satTex = null;
+    }
+    c.satCanvas = null;
+    c.texTier = -1;
+    c.bakeSize = 0;
+    c.texDowngraded = true;
+    this.texUpgradeQueue.remove(`${c.x},${c.y}`);
+  }
+
+  private isTextureUpgradeStillWanted = (entry: TextureUpgradeEntry): boolean => {
+    const c = this.chunks.get(entry.key);
+    if (!c || c.dead || !c.mesh || c.pending || c.texUpgrading) return false;
+    const p = this.pChunk();
+    const d = Math.max(Math.abs(c.x - p[0]), Math.abs(c.y - p[1]));
+    if (d > this.drawDist) return false;
+    const inCone = d <= 1 || this.isChunkInViewCone(c);
+    const zoom = this.getZoomFactor();
+    if (shouldDowngradeChunkTextures({ chunkDist: d, drawDist: this.drawDist, inViewCone: inCone, zoomFactor: zoom })) {
+      return false;
+    }
+    const cfg = computeChunkTexConfig({
+      chunkDist: d,
+      meshLod: c.lod,
+      naturalGround: this.naturalGround,
+      inViewCone: inCone,
+      zoomFactor: zoom,
+    });
+    if (c.texDowngraded) return true;
+    const curTier = c.texTier ?? -1;
+    const curBake = c.bakeSize ?? 0;
+    if (this.naturalGround) {
+      return curTier < cfg.satTier || curBake < cfg.bakeSize;
+    }
+    return curTier < cfg.satTier;
+  };
+
+  private updateChunkTextureLod(now: number): void {
+    const pk = this.pChunk();
+    const pkStr = `${pk[0]},${pk[1]}`;
+    const zoom = this.getZoomFactor();
+    const paused = shouldPauseTextureUpgrades({
+      speedMps: this.playerSpeedMps,
+      msSinceChunkChange: now - this.lastChunkChangeMs,
+    });
+    const fullScanDue =
+      pkStr !== this.lastTexLodPK ||
+      Math.abs(zoom - this.lastTexLodZoom) >= 0.12 ||
+      now - this.lastTexLodSyncMs >= 450;
+
+    if (!fullScanDue) {
+      if (!paused && this.texUpgradeQueue.queuedCount > 0) {
+        this.pumpTextureUpgrades();
+      }
+      return;
+    }
+
+    this.lastTexLodSyncMs = now;
+    this.lastTexLodPK = pkStr;
+    this.lastTexLodZoom = zoom;
+
+    for (const c of this.chunks.values()) {
+      if (c.dead || !c.mesh) continue;
+      const key = `${c.x},${c.y}`;
+      const d = Math.max(Math.abs(c.x - pk[0]), Math.abs(c.y - pk[1]));
+      const inCone = d <= 1 || this.isChunkInViewCone(c);
+
+      const mat = c.mesh.material as THREE.MeshLambertMaterial | undefined;
+      if (mat?.map && mat.map !== c.placeholderTex) {
+        const nextAniso = this.getAnisotropyForDistance(d, c);
+        if (mat.map.anisotropy !== nextAniso) {
+          mat.map.anisotropy = nextAniso;
+          mat.map.needsUpdate = true;
+        }
+      }
+
+      if (shouldDowngradeChunkTextures({ chunkDist: d, drawDist: this.drawDist, inViewCone: inCone, zoomFactor: zoom })) {
+        this.downgradeChunkTextures(c);
+        continue;
+      }
+
+      if (paused || c.pending || c.texUpgrading || this.texUpgradeQueue.hasInFlight(key)) {
+        continue;
+      }
+
+      const cfg = computeChunkTexConfig({
+        chunkDist: d,
+        meshLod: c.lod,
+        naturalGround: this.naturalGround,
+        inViewCone: inCone,
+        zoomFactor: zoom,
+      });
+      const curTier = c.texTier ?? -1;
+      const curBake = c.bakeSize ?? 0;
+      const needsUpgrade = c.texDowngraded
+        ? true
+        : this.naturalGround
+          ? curTier < cfg.satTier || curBake < cfg.bakeSize
+          : curTier < cfg.satTier;
+
+      if (needsUpgrade) {
+        this.texUpgradeQueue.enqueue({
+          key,
+          targetTier: cfg.satTier,
+          targetBakeSize: cfg.bakeSize,
+          dist: d,
+          inCone,
+        });
+      } else {
+        this.texUpgradeQueue.remove(key);
+      }
+    }
+
+    // Enforce memory-budget cap on resident chunk textures (dispose farthest heavy textures first)
+    this.refreshMemoryBudget(now);
+    const heavyTexEntries: Array<{ key: string; dist: number }> = [];
+    for (const c of this.chunks.values()) {
+      if (c.dead || !c.mesh) continue;
+      if (c.natTex || c.satTex || c.satCanvas) {
+        heavyTexEntries.push({
+          key: `${c.x},${c.y}`,
+          dist: Math.max(Math.abs(c.x - pk[0]), Math.abs(c.y - pk[1])),
+        });
+      }
+    }
+    const effectiveTexCap = this.memoryBudget.isPressure
+      ? Math.max(9, Math.floor(this.memoryBudget.maxChunkTextures * 0.75))
+      : this.memoryBudget.maxChunkTextures;
+    if (heavyTexEntries.length > effectiveTexCap) {
+      const toDowngrade = selectFarthestKeysToEvict(heavyTexEntries, effectiveTexCap, 1);
+      for (const key of toDowngrade) {
+        const ch = this.chunks.get(key);
+        if (ch && !ch.dead) {
+          this.downgradeChunkTextures(ch);
+        }
+      }
+      this.lastChunkTexturesResident = Math.max(0, heavyTexEntries.length - toDowngrade.length);
+    } else {
+      this.lastChunkTexturesResident = heavyTexEntries.length;
+    }
+
+    this.texUpgradeQueue.prune(this.isTextureUpgradeStillWanted);
+    if (!paused) {
+      this.pumpTextureUpgrades();
+    }
+  }
+
+  private refreshMemoryBudget(now: number, force = false): void {
+    if (!force && now - this.lastMemoryBudgetRefreshMs < 2000) return;
+    this.lastMemoryBudgetRefreshMs = now;
+    this.memoryBudget = readBrowserMemoryBudget();
+  }
+
+  private pumpTextureUpgrades(): void {
+    const maxConcurrent = getMaxTextureUpgrades(this.qualityPreset);
+    const g = this.gen;
+    while (this.texUpgradeQueue.inFlightCount < maxConcurrent) {
+      const next = this.texUpgradeQueue.popNext(maxConcurrent, this.isTextureUpgradeStillWanted);
+      if (!next) break;
+      const c = this.chunks.get(next.key);
+      if (!c || c.dead || !c.mesh) {
+        this.texUpgradeQueue.complete(next.key);
+        continue;
+      }
+      const p = this.pChunk();
+      const d = Math.max(Math.abs(c.x - p[0]), Math.abs(c.y - p[1]));
+      void this.upgradeChunkTextureOnly(c, next.key, next.targetTier, next.targetBakeSize, d, g);
+    }
+  }
+
+  private async upgradeChunkTextureOnly(
+    c: ChunkData,
+    key: string,
+    targetTier: number,
+    targetBakeSize: number,
+    chunkDist: number,
+    g: number
+  ): Promise<void> {
+    if (c.dead || c.texUpgrading || g !== this.gen) {
+      this.texUpgradeQueue.complete(key);
+      return;
+    }
+    c.texUpgrading = true;
+    try {
+      const IS = [1, 1, 2, 4][targetTier];
+      const iz = ZOOM + [0, 0, 1, 2][targetTier];
+      const S = targetTier === 0 ? 128 : IS * TILE_RES;
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = S;
+      const cx = cv.getContext('2d');
+      if (!cx) return;
+      cx.fillStyle = '#3d4a32';
+      cx.fillRect(0, 0, S, S);
+
+      await Promise.all(
+        Array.from({ length: IS * IS }, (_, k) => {
+          const a = k % IS;
+          const b = (k / IS) | 0;
+          return this.fetchImage(
+            `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${iz}/${c.y * IS + b}/${c.x * IS + a}`
+          ).then((im) => {
+            if (im) {
+              const dst = S / IS;
+              cx.drawImage(im, a * dst, b * dst, dst, dst);
+            }
+          });
+        })
+      );
+      if (c.dead || g !== this.gen || !c.mesh) return;
+
+      let nextNat: THREE.CanvasTexture | null = null;
+      let nextSat: THREE.CanvasTexture | null = null;
+      let appliedBakeSize = S;
+      if (this.naturalGround) {
+        const clampedBake = Math.min(512, Math.max(128, targetBakeSize));
+        appliedBakeSize = clampedBake;
+        const baked = await this.bakeGroundTextureForChunk(c, cv, undefined, chunkDist, clampedBake);
+        if (c.dead || g !== this.gen || !c.mesh) {
+          baked?.natTex.dispose();
+          return;
+        }
+        if (baked) {
+          nextNat = baked.natTex;
+          c.naturalMask = baked.naturalMask;
+          c.natNeighborKey = baked.natNeighborKey;
+        }
+      }
+      if (!this.naturalGround || !nextNat) {
+        nextSat = this.makeGroundTexture(cv, chunkDist, c);
+        appliedBakeSize = S;
+      }
+
+      const prevNat = c.natTex;
+      const prevSat = c.satTex;
+      const prevPlaceholder = c.placeholderTex;
+      c.satCanvas = cv;
+      c.natTex = nextNat;
+      c.satTex = nextSat;
+      c.placeholderTex = null;
+      c.texTier = targetTier;
+      c.bakeSize = appliedBakeSize;
+      c.texDowngraded = false;
+
+      const curMat = c.mesh.material as THREE.MeshLambertMaterial;
+      curMat.map = this.naturalGround && nextNat ? nextNat : (nextSat ?? nextNat ?? null);
+      curMat.needsUpdate = true;
+
+      if (prevNat && prevNat !== nextNat) prevNat.dispose();
+      if (prevSat && prevSat !== nextSat) prevSat.dispose();
+      if (prevPlaceholder) prevPlaceholder.dispose();
+    } catch {
+      // Non-fatal; existing lower-res texture remains visible
+    } finally {
+      c.texUpgrading = false;
+      this.texUpgradeQueue.complete(key);
+      if (!this.disposed && g === this.gen) {
+        const now = performance.now();
+        if (
+          !shouldPauseTextureUpgrades({
+            speedMps: this.playerSpeedMps,
+            msSinceChunkChange: now - this.lastChunkChangeMs,
+          })
+        ) {
+          this.pumpTextureUpgrades();
+        }
+      }
+    }
   }
 
   private fetchMacroTile(mx: number, my: number): Promise<Uint8ClampedArray | null> {
@@ -5513,6 +6282,7 @@ export class TerrainEngine {
   private buildPaddedBakeContext(c: ChunkData): {
     paddedMask: Uint8Array;
     paddedOceanMask?: Uint8Array;
+    paddedRoadMask?: Uint8Array;
     paddedHeights?: Float32Array;
     neighborKey: number;
   } {
@@ -5522,18 +6292,20 @@ export class TerrainEngine {
     const centerMask = (c.rawMask ?? c.mask)!;
 
     let anyOcean = Boolean(c.oceanMask);
+    let anyRoad = Boolean(c.roadMask);
     const neighborKey = this.computeNeighborBakeKey(c);
-    if (!anyOcean) {
-      for (let dy = -1; dy <= 1 && !anyOcean; dy++) {
-        for (let dx = -1; dx <= 1 && !anyOcean; dx++) {
+    if (!anyOcean || !anyRoad) {
+      for (let dy = -1; dy <= 1 && (!anyOcean || !anyRoad); dy++) {
+        for (let dx = -1; dx <= 1 && (!anyOcean || !anyRoad); dx++) {
           if (dx === 0 && dy === 0) continue;
-          if (this.chunks.get(`${c.x + dx},${c.y + dy}`)?.oceanMask) {
-            anyOcean = true;
-          }
+          const nb = this.chunks.get(`${c.x + dx},${c.y + dy}`);
+          if (nb?.oceanMask) anyOcean = true;
+          if (nb?.roadMask) anyRoad = true;
         }
       }
     }
     const paddedOceanMask = anyOcean ? new Uint8Array(pmSize * pmSize) : undefined;
+    const paddedRoadMask = anyRoad ? new Uint8Array(pmSize * pmSize) : undefined;
 
     for (let py = 0; py < pmSize; py++) {
       const gy = py - maskPad;
@@ -5554,12 +6326,18 @@ export class TerrainEngine {
           if (paddedOceanMask && nb!.oceanMask) {
             paddedOceanMask[outRow + px] = nb!.oceanMask[idx];
           }
+          if (paddedRoadMask && nb!.roadMask) {
+            paddedRoadMask[outRow + px] = nb!.roadMask[idx];
+          }
         } else {
           const cLx = clamp(gx, 0, MASK_SIZE - 1);
           const idx = cLy * MASK_SIZE + cLx;
           paddedMask[outRow + px] = centerMask[idx];
           if (paddedOceanMask && c.oceanMask) {
             paddedOceanMask[outRow + px] = c.oceanMask[idx];
+          }
+          if (paddedRoadMask && c.roadMask) {
+            paddedRoadMask[outRow + px] = c.roadMask[idx];
           }
         }
       }
@@ -5601,24 +6379,38 @@ export class TerrainEngine {
       }
     }
 
-    return { paddedMask, paddedOceanMask, paddedHeights, neighborKey };
+    return { paddedMask, paddedOceanMask, paddedRoadMask, paddedHeights, neighborKey };
   }
 
   private async bakeGroundTextureForChunk(
     c: ChunkData,
     satCv: HTMLCanvasElement,
-    prefetchedMacro?: { macroRgba: Uint8ClampedArray; gridSize: number } | null
+    prefetchedMacro?: { macroRgba: Uint8ClampedArray; gridSize: number } | null,
+    chunkDist?: number,
+    targetBakeSize?: number
   ): Promise<{ natTex: THREE.CanvasTexture; naturalMask: Uint8Array; natNeighborKey: number } | null> {
-    const S = satCv.width;
-    const cx = satCv.getContext('2d');
+    const rawS = satCv.width;
+    const S = Math.min(512, targetBakeSize ?? rawS);
     const sourceMask = c.rawMask ?? c.mask;
-    if (!cx || !sourceMask) return null;
+    if (!sourceMask) return null;
+
+    let bakeCv = satCv;
+    if (S !== rawS) {
+      bakeCv = document.createElement('canvas');
+      bakeCv.width = bakeCv.height = S;
+      const bCtx = bakeCv.getContext('2d');
+      if (!bCtx) return null;
+      bCtx.imageSmoothingEnabled = true;
+      bCtx.drawImage(satCv, 0, 0, S, S);
+    }
+    const cx = bakeCv.getContext('2d');
+    if (!cx) return null;
 
     const macroPatch =
       prefetchedMacro !== undefined ? prefetchedMacro : await this.fetchMacroPatchForChunk(c);
     if (c.dead) return null;
 
-    const { paddedMask, paddedOceanMask, paddedHeights, neighborKey } = this.buildPaddedBakeContext(c);
+    const { paddedMask, paddedOceanMask, paddedRoadMask, paddedHeights, neighborKey } = this.buildPaddedBakeContext(c);
     const rgba = cx.getImageData(0, 0, S, S).data;
     const heights = c.H2 ?? c.H;
     const worldX = (c.x - this.tx0) * this.cs;
@@ -5631,6 +6423,7 @@ export class TerrainEngine {
       mask: sourceMask,
       maskSize: MASK_SIZE,
       oceanMask: c.oceanMask ?? undefined,
+      roadMask: c.roadMask ?? undefined,
       heights: heights ?? undefined,
       heightSize: TILE_RES,
       macroRgba: macroPatch?.macroRgba,
@@ -5639,6 +6432,7 @@ export class TerrainEngine {
       macroPad: MACRO_DEFAULT_PAD,
       paddedMask,
       paddedOceanMask,
+      paddedRoadMask,
       maskPad: MASK_DEFAULT_PAD,
       paddedHeights,
       heightPad: HEIGHT_DEFAULT_PAD,
@@ -5655,8 +6449,15 @@ export class TerrainEngine {
     const imgData = nCtx.createImageData(S, S);
     imgData.data.set(baked.rgba);
     nCtx.putImageData(imgData, 0, 0);
+    const dist =
+      chunkDist !== undefined
+        ? chunkDist
+        : (() => {
+            const p = this.pChunk();
+            return Math.max(Math.abs(c.x - p[0]), Math.abs(c.y - p[1]));
+          })();
     return {
-      natTex: this.makeGroundTexture(natCv),
+      natTex: this.makeGroundTexture(natCv, dist, c),
       naturalMask: baked.naturalMask,
       natNeighborKey: neighborKey,
     };
@@ -5664,10 +6465,15 @@ export class TerrainEngine {
 
   private refreshNaturalGroundIfNeeded(nb: ChunkData, g: number): void {
     if (!this.naturalGround || nb.dead || nb.natRefreshing || !nb.natTex || !nb.satCanvas || !nb.mesh) return;
+    const p = this.pChunk();
+    const d = Math.max(Math.abs(nb.x - p[0]), Math.abs(nb.y - p[1]));
+    // Skip expensive neighbor re-bakes on distant chunks to prevent bake storms while moving
+    if (d > 2) return;
     if (nb.natNeighborKey === this.computeNeighborBakeKey(nb)) return;
     const targetSatCv = nb.satCanvas;
+    const targetBake = Math.min(512, nb.bakeSize ?? (d <= 2 ? 512 : 256));
     nb.natRefreshing = true;
-    void this.bakeGroundTextureForChunk(nb, targetSatCv)
+    void this.bakeGroundTextureForChunk(nb, targetSatCv, undefined, d, targetBake)
       .then((bakedRes) => {
         if (!bakedRes || nb.dead || g !== this.gen || nb.satCanvas !== targetSatCv) {
           bakedRes?.natTex.dispose();
@@ -5710,7 +6516,12 @@ export class TerrainEngine {
       c.natTex.dispose();
       c.natTex = null;
     }
+    if (c.placeholderTex) {
+      c.placeholderTex.dispose();
+      c.placeholderTex = null;
+    }
     c.satCanvas = null;
+    this.texUpgradeQueue.remove(`${c.x},${c.y}`);
     c.mask = null;
     c.rawMask = null;
     c.naturalMask = null;
@@ -5720,6 +6531,13 @@ export class TerrainEngine {
       c.maskTex.dispose();
       c.maskTex = null;
     }
+    if (c.waterOriginTex) {
+      c.waterOriginTex.dispose();
+      c.waterOriginTex = null;
+    }
+    c.waterOriginMask = null;
+    c.waterStats = undefined;
+    c.roadMask = null;
     if (c.waterTex && c.waterTex !== this.dummyDryWaterTex && c.waterTex !== this.dummyDeepWaterTex) {
       c.waterTex.dispose();
     }
@@ -5762,9 +6580,22 @@ export class TerrainEngine {
       newlyElevated = true;
     }
 
-    const IS = [1, 2, 4][lod];
-    const iz = ZOOM + [0, 1, 2][lod];
-    const S = IS * TILE_RES;
+    // Dynamic Texture LOD: keep terrain mesh K=[33, 65, 193] unchanged.
+    // When naturalGround is ON, cap satellite download at 1 tile (256x256) and bake at 512x512 max.
+    const p = this.pChunk();
+    const chunkDist = Math.max(Math.abs(c.x - p[0]), Math.abs(c.y - p[1]));
+    const inCone = chunkDist <= 1 || this.isChunkInViewCone(c);
+    const texCfg = computeChunkTexConfig({
+      chunkDist,
+      meshLod: lod,
+      naturalGround: this.naturalGround,
+      inViewCone: inCone,
+      zoomFactor: this.getZoomFactor(),
+    });
+    const texTier = texCfg.satTier;
+    const IS = texCfg.tilesPerAxis;
+    const iz = ZOOM + texCfg.zoomOffset;
+    const S = texCfg.satSize;
     const cv = document.createElement('canvas');
     cv.width = cv.height = S;
     const cx = cv.getContext('2d')!;
@@ -5781,7 +6612,10 @@ export class TerrainEngine {
           return this.fetchImage(
             `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${iz}/${c.y * IS + b}/${c.x * IS + a}`
           ).then((im) => {
-            if (im) cx.drawImage(im, a * TILE_RES, b * TILE_RES);
+            if (im) {
+              const dst = S / IS;
+              cx.drawImage(im, a * dst, b * dst, dst, dst);
+            }
           });
         })
       ),
@@ -5798,6 +6632,7 @@ export class TerrainEngine {
     mx.drawImage(cv, 0, 0, MASK_SIZE, MASK_SIZE);
     const d = mx.getImageData(0, 0, MASK_SIZE, MASK_SIZE).data;
     const mask = computeBiomeMaskFromImageData(d, MASK_SIZE);
+    const biomeMaskBeforeWater = new Uint8Array(mask);
 
     if (vecWaterRes && vecWaterRes.waterPixelCount > 0) {
       for (let k = 0; k < MASK_SIZE * MASK_SIZE; k++) {
@@ -5805,6 +6640,11 @@ export class TerrainEngine {
           mask[k] = BiomeCell.Water;
         }
       }
+    }
+    if (vecWaterRes && vecWaterRes.roadPixelCount > 0) {
+      c.roadMask = vecWaterRes.roadMask;
+    } else {
+      c.roadMask = null;
     }
     let vecOceanUpdated = false;
     if (vecWaterRes && vecWaterRes.oceanPixelCount > 0) {
@@ -5839,8 +6679,27 @@ export class TerrainEngine {
       heightSize: TILE_RES,
       chunkSizeM: this.cs,
       seedWater,
+      biomeMask: biomeMaskBeforeWater,
+      roadMask: c.roadMask,
     });
-    c.waterBinaryMask = unifiedWater.waterMask;
+    const validatedWater = validateFallbackWaterMask({
+      waterMask: unifiedWater.waterMask,
+      trustedMask: seedWater,
+      biomeMask: biomeMaskBeforeWater,
+      heights: c.H,
+      heightSize: TILE_RES,
+      vectorWaterMask: vecWaterMask,
+      size: MASK_SIZE,
+    });
+    c.waterBinaryMask = validatedWater.waterMask;
+    c.waterOriginMask = validatedWater.originMask;
+    c.waterStats = {
+      trusted: validatedWater.counts.trusted,
+      connected: validatedWater.counts.connected,
+      kept: validatedWater.counts.kept,
+      rejected: validatedWater.counts.rejected,
+      ms: validatedWater.elapsedMs,
+    };
     for (let k = 0; k < MASK_SIZE * MASK_SIZE; k++) {
       if (c.waterBinaryMask[k]) {
         c.mask[k] = BiomeCell.Water;
@@ -5851,7 +6710,7 @@ export class TerrainEngine {
 
     if ((c.oceanPixelCount ?? 0) > 0 || (c.demCoastalCount ?? 0) > 0 || this.hasOsmCoastline) {
       this.carveCoastalSeabedOnChunk(c);
-      if (unifiedWater.fallbackPixelCount > 0) {
+      if (validatedWater.counts.connected > 0 || validatedWater.counts.kept > 0) {
         this.oceanMaskDirty = true;
         vecOceanUpdated = true;
       }
@@ -5859,8 +6718,10 @@ export class TerrainEngine {
 
     let natTex: THREE.CanvasTexture | null = null;
     let satTex: THREE.CanvasTexture | null = null;
+    let appliedBakeSize = S;
     if (this.naturalGround) {
-      const bakedRes = await this.bakeGroundTextureForChunk(c, cv, macroPatch);
+      appliedBakeSize = Math.min(512, texCfg.bakeSize);
+      const bakedRes = await this.bakeGroundTextureForChunk(c, cv, macroPatch, chunkDist, appliedBakeSize);
       if (c.dead || g !== this.gen) {
         bakedRes?.natTex.dispose();
         return;
@@ -5876,9 +6737,10 @@ export class TerrainEngine {
       }
     }
     if (!this.naturalGround || !natTex) {
-      satTex = this.makeGroundTexture(cv);
+      satTex = this.makeGroundTexture(cv, chunkDist, c);
+      appliedBakeSize = S;
     }
-    const tex = this.naturalGround && natTex ? natTex : (satTex ?? this.makeGroundTexture(cv));
+    const tex = this.naturalGround && natTex ? natTex : (satTex ?? this.makeGroundTexture(cv, chunkDist, c));
 
     const K = [33, 65, 193][lod];
     const Hm = new Float32Array(K * K);
@@ -5895,21 +6757,37 @@ export class TerrainEngine {
       c.natTex.dispose();
       c.natTex = null;
     }
+    if (c.placeholderTex) {
+      c.placeholderTex.dispose();
+      c.placeholderTex = null;
+    }
     c.satCanvas = cv;
     c.satTex = satTex;
     c.natTex = natTex;
+    c.texTier = texTier;
+    c.bakeSize = appliedBakeSize;
+    c.texDowngraded = false;
     if (c.maskTex) {
       c.maskTex.dispose();
       c.maskTex = null;
     }
+    if (c.waterOriginTex) {
+      c.waterOriginTex.dispose();
+      c.waterOriginTex = null;
+    }
     c.waterReady = true;
     c.maskTex = this.createMaskTexture(c.mask);
+    const hasWaterOrigin =
+      !!c.waterOriginMask &&
+      !!c.waterStats &&
+      c.waterStats.trusted + c.waterStats.connected + c.waterStats.kept + c.waterStats.rejected > 0;
+    c.waterOriginTex = hasWaterOrigin && c.waterOriginMask ? this.createMaskTexture(c.waterOriginMask) : null;
     this.buildOrUpdateChunkWaterTex(c);
     const prevLod = c.lod;
     c.lod = lod;
     c.mesh = new THREE.Mesh(
       this.chunkGeo(c, K, Hm),
-      this.terrainMaterial(tex, c.maskTex, c.waterTexUniform)
+      this.terrainMaterial(tex, c.maskTex, c.waterTexUniform, c.waterOriginTex)
     );
     c.mesh.castShadow = true;
     c.mesh.receiveShadow = true;
@@ -5990,11 +6868,13 @@ export class TerrainEngine {
 
   private pump(): void {
     const zoom = this.getZoomFactor();
-    const maxConcurrent = zoom > 1.25 ? 3 : 2;
+    const maxConcurrent = zoom > 1.25 ? 5 : this.chunks.size < 25 ? 5 : 4;
     while (this.activeDownloads < maxConcurrent && this.queue.length) {
       const p = this.pChunk();
       const zoomed = zoom > 1.25;
-      this.queue.sort((a, b) => this.chunkStreamPriority(a, p, zoomed) - this.chunkStreamPriority(b, p, zoomed));
+      if (this.queue.length > 1) {
+        this.queue.sort((a, b) => this.chunkStreamPriority(a, p, zoomed) - this.chunkStreamPriority(b, p, zoomed));
+      }
       const c = this.queue.shift()!;
       if (c.dead) continue;
       this.activeDownloads++;
@@ -6010,14 +6890,20 @@ export class TerrainEngine {
   }
 
   private updateChunks(): void {
+    this.refreshMemoryBudget(performance.now());
     const p = this.pChunk();
+    const effectiveDrawDist =
+      this.memoryBudget.isLowMemory && this.memoryBudget.maxResidentChunks <= 29
+        ? Math.min(this.drawDist, 2)
+        : this.drawDist;
+
     for (const c of [...this.chunks.values()]) {
-      if (Math.max(Math.abs(c.x - p[0]), Math.abs(c.y - p[1])) > this.drawDist + 1) {
+      if (Math.max(Math.abs(c.x - p[0]), Math.abs(c.y - p[1])) > effectiveDrawDist + 1) {
         this.disposeChunk(c);
       }
     }
-    for (let dy = -this.drawDist; dy <= this.drawDist; dy++) {
-      for (let dx = -this.drawDist; dx <= this.drawDist; dx++) {
+    for (let dy = -effectiveDrawDist; dy <= effectiveDrawDist; dy++) {
+      for (let dx = -effectiveDrawDist; dx <= effectiveDrawDist; dx++) {
         const x = p[0] + dx;
         const y = p[1] + dy;
         const key = `${x},${y}`;
@@ -6027,6 +6913,21 @@ export class TerrainEngine {
           this.chunks.set(key, c);
         }
         if (c.lod !== this.wantLod(c)) this.enqueue(c);
+      }
+    }
+
+    if (this.chunks.size > this.memoryBudget.maxResidentChunks) {
+      const entries: Array<{ key: string; dist: number }> = [];
+      for (const [key, ch] of this.chunks.entries()) {
+        entries.push({
+          key,
+          dist: Math.max(Math.abs(ch.x - p[0]), Math.abs(ch.y - p[1])),
+        });
+      }
+      const evictKeys = selectFarthestKeysToEvict(entries, this.memoryBudget.maxResidentChunks, 1);
+      for (const key of evictKeys) {
+        const ch = this.chunks.get(key);
+        if (ch && !ch.dead) this.disposeChunk(ch);
       }
     }
   }
@@ -6358,6 +7259,10 @@ export class TerrainEngine {
     for (const c of [...this.chunks.values()]) this.disposeChunk(c);
     this.queue.length = 0;
     this.osmQ.length = 0;
+    this.texUpgradeQueue.clear();
+    this.hasSpeedPos = false;
+    this.playerSpeedMps = 0;
+    this.lastChunkChangeMs = performance.now();
     this.osmWaterPolygons.clear();
     this.osmWaterways.clear();
     for (const entry of this.lakeMeshes.values()) {
@@ -6425,12 +7330,88 @@ export class TerrainEngine {
     this.lastFovScanZoom = 1;
     this.applyAtmosphere();
 
+    await this.warmUpShadersOnce(g);
+    if (g !== this.gen || this.disposed) return;
+
     this.ready = true;
     this.lastPK = '';
     this.updateChunks();
     document.body.setAttribute('data-state', 'ready');
     this.statusText = 'Streaming imagery...';
     this.emitHud(true);
+  }
+
+  private async warmUpShadersOnce(gen: number): Promise<void> {
+    if (this.shadersWarmedUp || this.disposed || gen !== this.gen) return;
+    this.shadersWarmedUp = true;
+    this.statusText = 'Warming up shaders...';
+    this.emitHud(true);
+
+    const warmGeo = new THREE.PlaneGeometry(1, 1);
+    const warmTerrainMat = this.terrainMaterial(
+      this.dummyMaskTex,
+      this.dummyMaskTex,
+      { value: this.dummyDryWaterTex }
+    );
+    const warmGroup = new THREE.Group();
+    warmGroup.name = 'shader-warmup';
+    warmGroup.position.copy(this.player.pos);
+
+    const addDummy = (mat: THREE.Material) => {
+      const m = new THREE.Mesh(warmGeo, mat);
+      m.frustumCulled = false;
+      m.scale.set(0.001, 0.001, 0.001);
+      warmGroup.add(m);
+    };
+
+    addDummy(warmTerrainMat);
+    addDummy(this.sharedWaterMat);
+    addDummy(this.oceanMat);
+    for (const mat of Object.values(this.vegMats)) {
+      if (Array.isArray(mat)) {
+        for (const sub of mat) addDummy(sub);
+      } else {
+        addDummy(mat);
+      }
+    }
+
+    const prevOceanVis = this.oceanMesh.visible;
+    this.oceanMesh.visible = true;
+    this.scene.add(warmGroup);
+
+    try {
+      const rendererWithAsync = this.renderer as THREE.WebGLRenderer & {
+        compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<void>;
+      };
+      if (typeof rendererWithAsync.compileAsync === 'function' && !this.isSoftwareGl) {
+        await Promise.all([
+          rendererWithAsync.compileAsync(this.scene, this.camera),
+          rendererWithAsync.compileAsync(this.cloudScene, this.postCamera),
+          rendererWithAsync.compileAsync(this.cloudShadowScene, this.postCamera),
+          rendererWithAsync.compileAsync(this.compositeScene, this.postCamera),
+        ]);
+      } else {
+        const prevTarget = this.renderer.getRenderTarget();
+        this.renderer.compile(this.scene, this.camera);
+        this.renderer.compile(this.cloudScene, this.postCamera);
+        this.renderer.compile(this.cloudShadowScene, this.postCamera);
+        this.renderer.compile(this.compositeScene, this.postCamera);
+        this.renderer.setRenderTarget(this.sceneRT);
+        this.renderer.render(this.scene, this.camera);
+        this.renderer.setRenderTarget(prevTarget);
+      }
+    } catch {
+      try {
+        this.renderer.compile(this.scene, this.camera);
+      } catch {
+        // Warm-up failure must not block terrain startup.
+      }
+    } finally {
+      this.scene.remove(warmGroup);
+      this.oceanMesh.visible = prevOceanVis;
+      warmGeo.dispose();
+      warmTerrainMat.dispose();
+    }
   }
 
   // ---- Frame Loop ----
@@ -6480,6 +7461,20 @@ export class TerrainEngine {
       isSoftwareGl: this.isSoftwareGl,
       ready: this.ready,
     });
+
+    if (this.ready && this.qualityMode === 'auto') {
+      const autoRes = stepAutoQualityGovernor(this.autoQualityState, {
+        nowMs: now,
+        frameMs: rawFrameMs,
+        isLoadingChunks: this.queue.length + this.activeDownloads > 2,
+        enabled: true,
+        isSoftwareGl: this.isSoftwareGl,
+      });
+      this.autoQualityState = autoRes.state;
+      if (autoRes.changed) {
+        this.applyAutoQualityLevel(autoRes.levelConfig);
+      }
+    }
 
     this.foliageUniforms.uTime.value = now * 0.001;
     this.starUniforms.uTime.value = now * 0.001;
@@ -6542,7 +7537,28 @@ export class TerrainEngine {
         }
       }
 
+      if (this.hasSpeedPos && dt > 0.001) {
+        const instDist = Math.hypot(
+          this.player.pos.x - this.lastSpeedPosX,
+          this.player.pos.y - this.lastSpeedPosY,
+          this.player.pos.z - this.lastSpeedPosZ
+        );
+        const instSpeed = instDist / dt;
+        this.playerSpeedMps += (instSpeed - this.playerSpeedMps) * Math.min(1, dt * 6);
+      } else {
+        this.hasSpeedPos = true;
+      }
+      this.lastSpeedPosX = this.player.pos.x;
+      this.lastSpeedPosY = this.player.pos.y;
+      this.lastSpeedPosZ = this.player.pos.z;
+      if (Number.isFinite(rawFrameMs) && rawFrameMs > 0 && rawFrameMs < 2000) {
+        this.lastFrameMs += (rawFrameMs - this.lastFrameMs) * 0.15;
+      }
+
       const pk = this.pChunk().join(',');
+      if (pk !== this.lastPK) {
+        this.lastChunkChangeMs = now;
+      }
       const zoom = this.getZoomFactor();
       const zoomedTurned =
         zoom > 1.25 &&
@@ -6564,6 +7580,7 @@ export class TerrainEngine {
         this.lastDynamicSyncMs = now;
         this.applyDynamicFoliageFades();
       }
+      this.updateChunkTextureLod(now);
       this.updateVegetationPatches();
       if (
         this.oceanMesh.visible &&
@@ -6596,7 +7613,7 @@ export class TerrainEngine {
         this.player.pos.y - this.lastHorizonEvalPos[1],
         this.player.pos.z - this.lastHorizonEvalPos[2]
       );
-      if (movedHor > 25 && now - this.lastHorizonEvalMs > 400 && this.clockMode !== 'realtime' && this.timeSpeed === 0) {
+      if (movedHor > 85 && now - this.lastHorizonEvalMs > 1200 && this.clockMode !== 'realtime' && this.timeSpeed === 0) {
         this.applyAtmosphere();
       }
 
@@ -6624,6 +7641,7 @@ export class TerrainEngine {
   }
 
   private renderFrame(): void {
+    this.renderer.info.reset();
     this.camera.updateMatrixWorld();
     const e = this.camera.matrixWorld.elements;
     this.cloudUniforms.uCamRight.value.set(e[0], e[1], e[2]).normalize();
@@ -6646,13 +7664,17 @@ export class TerrainEngine {
 
     const prevTarget = this.renderer.getRenderTarget();
 
-    // Update 2D projected cloud shadow map (1:1 locked to volumetric clouds; throttled on Low preset)
+    const cloudsActive = this.cloudNoiseReady && this.cloudCoverage > 0.005;
+    this.compositeUniforms.uCloudsActive.value = cloudsActive ? 1 : 0;
+
+    // Update 2D projected cloud shadow map (1:1 locked to volumetric clouds; throttled on Low/Balanced presets)
     if (
+      cloudsActive &&
       this.terrainUniforms.uCloudShadowStrength.value > 0.005 &&
-      this.terrainUniforms.uCloudCover.value > 0.005 &&
       this.skyUniforms.uSunDir.value.y > 0.02
     ) {
-      if (this.cloudQuality !== 'low' || this.cloudShadowDirty || (this.shadowFrameCounter & 1) === 0) {
+      const throttleShadow = this.cloudQuality === 'low' || this.cloudQuality === 'balanced';
+      if (!throttleShadow || this.cloudShadowDirty || (this.shadowFrameCounter & 1) === 0) {
         const sy = Math.max(0.16, this.skyUniforms.uSunDir.value.y);
         const elevAbovePlayer = Math.max(0, this.cloudBaseY - this.player.pos.y);
         const rawCx = this.player.pos.x + this.skyUniforms.uSunDir.value.x * (elevAbovePlayer / sy);
@@ -6674,13 +7696,18 @@ export class TerrainEngine {
     this.renderer.clear();
     this.renderer.render(this.scene, this.camera);
 
-    this.renderer.setRenderTarget(this.cloudRT);
-    this.renderer.clear();
-    this.renderer.render(this.cloudScene, this.postCamera);
+    if (cloudsActive) {
+      this.renderer.setRenderTarget(this.cloudRT);
+      this.renderer.clear();
+      this.renderer.render(this.cloudScene, this.postCamera);
+    }
 
     this.renderer.setRenderTarget(prevTarget);
     this.renderer.clear();
     this.renderer.render(this.compositeScene, this.postCamera);
+
+    this.lastDrawCalls = this.renderer.info.render.calls;
+    this.lastTriangles = this.renderer.info.render.triangles;
   }
 
   private emitHud(force: boolean): void {
@@ -6724,6 +7751,28 @@ export class TerrainEngine {
       pointerLocked: this.pointerLocked,
       maskDebug: this.maskDebug,
       fovDeg: this.cameraFov,
+      perfDebug: this.perfDebug,
+      frameMs: this.lastFrameMs,
+      drawCalls: this.lastDrawCalls,
+      triangles: this.lastTriangles,
+      texturesInMemory: this.renderer.info.memory.textures,
+      texUpgradesInFlight: this.texUpgradeQueue.inFlightCount,
+      texUpgradesQueued: this.texUpgradeQueue.queuedCount,
+      activeBakes: getActiveGroundBakeCount(),
+      tileDownloadsInFlight: this.inflightImgs,
+      qualityMode: this.qualityMode,
+      autoQualityLevel: this.autoQualityState.level,
+      autoQualityLabel: formatAutoQualityLabel(this.qualityMode, this.autoQualityState.level),
+      memoryBudgetLow: this.memoryBudget.isLowMemory,
+      chunkTexturesResident: this.lastChunkTexturesResident,
+      chunkTexturesCap: this.memoryBudget.maxChunkTextures,
+      vegPatchesResident: this.vegPatches.size,
+      vegPatchesCap: this.memoryBudget.maxVegPatches,
+      waterTrusted: this.chunks.get(this.pChunk().join(','))?.waterStats?.trusted ?? 0,
+      waterConnected: this.chunks.get(this.pChunk().join(','))?.waterStats?.connected ?? 0,
+      waterKept: this.chunks.get(this.pChunk().join(','))?.waterStats?.kept ?? 0,
+      waterRejected: this.chunks.get(this.pChunk().join(','))?.waterStats?.rejected ?? 0,
+      waterValidatorMs: this.chunks.get(this.pChunk().join(','))?.waterStats?.ms ?? 0,
     });
   }
 
@@ -6732,6 +7781,7 @@ export class TerrainEngine {
     cancelAnimationFrame(this.animId);
     clearTimeout(this.animId);
     this.unbindEvents();
+    this.texUpgradeQueue.reset();
     for (const c of [...this.chunks.values()]) this.disposeChunk(c);
     for (const entry of this.lakeMeshes.values()) {
       this.waterBodiesGroup.remove(entry.mesh);
@@ -6746,6 +7796,10 @@ export class TerrainEngine {
     if (this.oceanWorker) {
       this.oceanWorker.terminate();
       this.oceanWorker = null;
+    }
+    if (this.cloudNoiseWorker) {
+      this.cloudNoiseWorker.terminate();
+      this.cloudNoiseWorker = null;
     }
     this.oceanSentChunkRevs.clear();
     this.oceanPendingMeta.clear();

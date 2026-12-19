@@ -13,6 +13,7 @@ export interface GroundBakeInput {
   mask: Uint8Array;
   maskSize?: number;
   oceanMask?: Uint8Array;
+  roadMask?: Uint8Array;
   heights?: Float32Array;
   heightSize?: number;
   slope?: Float32Array;
@@ -23,9 +24,10 @@ export interface GroundBakeInput {
   macroGridSize?: number;
   macroChunkTexels?: number;
   macroPad?: number;
-  /** Neighbor-padded biome & ocean masks (`maskSize + 2 * maskPad`). */
+  /** Neighbor-padded biome, ocean & road masks (`maskSize + 2 * maskPad`). */
   paddedMask?: Uint8Array;
   paddedOceanMask?: Uint8Array;
+  paddedRoadMask?: Uint8Array;
   maskPad?: number;
   /** Neighbor-padded heightmap (`heightSize + 2 * heightPad`). */
   paddedHeights?: Float32Array;
@@ -982,6 +984,7 @@ export function bakeNaturalGroundWithMask(input: GroundBakeInput): GroundBakeRes
   const pmSize = usePaddedMask ? maskSize + 2 * mPad : maskSize;
   const activeMask = input.paddedMask ?? mask;
   const activeOcean = input.paddedOceanMask ?? (usePaddedMask ? undefined : oceanMask);
+  const activeRoad = input.paddedRoadMask ?? (usePaddedMask ? undefined : input.roadMask);
 
   const { isWater, waterWeight } = buildWaterPreservationWeights(
     activeMask,
@@ -1065,7 +1068,7 @@ export function bakeNaturalGroundWithMask(input: GroundBakeInput): GroundBakeRes
         mPureWater[k] = 1;
         continue;
       }
-      if (activeMask[k] === BiomeCell.Excluded) {
+      if (activeMask[k] === BiomeCell.Excluded || (activeRoad && activeRoad[k] > 0)) {
         mUrbanRaw[k] = 1;
         rawEdgeFrac[k] = 0.5;
       }
@@ -1080,7 +1083,8 @@ export function bakeNaturalGroundWithMask(input: GroundBakeInput): GroundBakeRes
       if (mCloudCount[mIdx] > 0) mCloudRaw[pmIdx] = 1;
       const land = mLandCount[mIdx];
       if (land > 0) {
-        const excludedAdd = activeMask[pmIdx] === BiomeCell.Excluded ? land * 0.5 : 0;
+        const isManMade = activeMask[pmIdx] === BiomeCell.Excluded || (activeRoad && activeRoad[pmIdx] > 0);
+        const excludedAdd = isManMade ? land * 0.5 : 0;
         rawEdgeFrac[pmIdx] = (mEdgeLowSatCount[mIdx] + excludedAdd) / land;
         rawPaveFrac[pmIdx] = mPavementCount[mIdx] / land;
       }
@@ -1647,58 +1651,97 @@ export function bakeNaturalGround(input: GroundBakeInput): Uint8ClampedArray {
   return bakeNaturalGroundWithMask(input).rgba;
 }
 
-// ---- Off-thread Web Worker runner (follows waterTileWorker pattern) ----
+// ---- Off-thread Web Worker pool (parallel chunk ground baking) ----
 
-let bakeWorker: Worker | null = null;
+interface BakeWorkerSlot {
+  worker: Worker;
+  inflight: number;
+}
+
+const bakeWorkerPool: BakeWorkerSlot[] = [];
+let bakePoolInitialized = false;
 let workerDisabled = false;
 let nextBakeReqId = 1;
 const pendingBakes = new Map<
   number,
-  { resolve: (res: GroundBakeResult) => void; reject: (err: Error) => void }
+  {
+    slot: BakeWorkerSlot;
+    resolve: (res: GroundBakeResult) => void;
+    reject: (err: Error) => void;
+  }
 >();
 
-function getGroundBakeWorker(): Worker | null {
+function getDesiredPoolSize(): number {
+  if (typeof navigator === 'undefined') return 2;
+  const cores = navigator.hardwareConcurrency || 4;
+  return Math.max(2, Math.min(4, Math.floor(cores / 2)));
+}
+
+function getGroundBakeWorkerSlot(): BakeWorkerSlot | null {
   if (workerDisabled || typeof Worker === 'undefined') return null;
-  if (bakeWorker) return bakeWorker;
-  try {
-    bakeWorker = new Worker(new URL('./groundBakeWorker.ts', import.meta.url), { type: 'module' });
-    bakeWorker.onmessage = (
-      e: MessageEvent<{ id: number; rgbaBuffer?: ArrayBuffer; naturalMaskBuffer?: ArrayBuffer; error?: string }>
-    ) => {
-      const pending = pendingBakes.get(e.data.id);
-      if (!pending) return;
-      pendingBakes.delete(e.data.id);
-      if (e.data.rgbaBuffer && e.data.naturalMaskBuffer) {
-        pending.resolve({
-          rgba: new Uint8ClampedArray(e.data.rgbaBuffer),
-          naturalMask: new Uint8Array(e.data.naturalMaskBuffer),
-        });
-      } else {
-        pending.reject(new Error(e.data.error || 'groundBake worker failed'));
+  if (!bakePoolInitialized) {
+    bakePoolInitialized = true;
+    const count = getDesiredPoolSize();
+    try {
+      for (let i = 0; i < count; i++) {
+        const worker = new Worker(new URL('./groundBakeWorker.ts', import.meta.url), { type: 'module' });
+        const slot: BakeWorkerSlot = { worker, inflight: 0 };
+        worker.onmessage = (
+          e: MessageEvent<{ id: number; rgbaBuffer?: ArrayBuffer; naturalMaskBuffer?: ArrayBuffer; error?: string }>
+        ) => {
+          const pending = pendingBakes.get(e.data.id);
+          if (!pending) return;
+          pendingBakes.delete(e.data.id);
+          pending.slot.inflight = Math.max(0, pending.slot.inflight - 1);
+          if (e.data.rgbaBuffer && e.data.naturalMaskBuffer) {
+            pending.resolve({
+              rgba: new Uint8ClampedArray(e.data.rgbaBuffer),
+              naturalMask: new Uint8Array(e.data.naturalMaskBuffer),
+            });
+          } else {
+            pending.reject(new Error(e.data.error || 'groundBake worker failed'));
+          }
+        };
+        worker.onerror = () => {
+          const idx = bakeWorkerPool.indexOf(slot);
+          if (idx >= 0) bakeWorkerPool.splice(idx, 1);
+          for (const [reqId, p] of pendingBakes.entries()) {
+            if (p.slot === slot) {
+              pendingBakes.delete(reqId);
+              p.reject(new Error('groundBake worker error'));
+            }
+          }
+          if (bakeWorkerPool.length === 0) {
+            workerDisabled = true;
+          }
+        };
+        bakeWorkerPool.push(slot);
       }
-    };
-    bakeWorker.onerror = () => {
-      workerDisabled = true;
-      for (const p of pendingBakes.values()) {
-        p.reject(new Error('groundBake worker error'));
+    } catch {
+      if (bakeWorkerPool.length === 0) {
+        workerDisabled = true;
+        return null;
       }
-      pendingBakes.clear();
-      bakeWorker = null;
-    };
-    return bakeWorker;
-  } catch {
-    workerDisabled = true;
-    return null;
+    }
   }
+
+  if (bakeWorkerPool.length === 0) return null;
+  let best = bakeWorkerPool[0];
+  for (let i = 1; i < bakeWorkerPool.length; i++) {
+    if (bakeWorkerPool[i].inflight < best.inflight) {
+      best = bakeWorkerPool[i];
+    }
+  }
+  return best;
 }
 
 /**
- * Runs `bakeNaturalGroundWithMask` off the main thread via `groundBakeWorker.ts` when Web Workers
- * are available, falling back to synchronous execution otherwise.
+ * Runs `bakeNaturalGroundWithMask` off the main thread across a pool of Web Workers when available,
+ * falling back to synchronous execution otherwise.
  */
 export async function bakeNaturalGroundWithMaskAsync(input: GroundBakeInput): Promise<GroundBakeResult> {
-  const worker = getGroundBakeWorker();
-  if (!worker) {
+  const slot = getGroundBakeWorkerSlot();
+  if (!slot) {
     return bakeNaturalGroundWithMask(input);
   }
 
@@ -1706,28 +1749,33 @@ export async function bakeNaturalGroundWithMaskAsync(input: GroundBakeInput): Pr
   const rgbaCopy = new Uint8ClampedArray(input.rgba);
   const maskCopy = new Uint8Array(input.mask);
   const oceanMaskCopy = input.oceanMask ? new Uint8Array(input.oceanMask) : undefined;
+  const roadMaskCopy = input.roadMask ? new Uint8Array(input.roadMask) : undefined;
   const heightsCopy = input.heights ? new Float32Array(input.heights) : undefined;
   const slopeCopy = input.slope ? new Float32Array(input.slope) : undefined;
   const altitudeCopy = input.altitude ? new Float32Array(input.altitude) : undefined;
   const macroRgbaCopy = input.macroRgba ? new Uint8ClampedArray(input.macroRgba) : undefined;
   const paddedMaskCopy = input.paddedMask ? new Uint8Array(input.paddedMask) : undefined;
   const paddedOceanMaskCopy = input.paddedOceanMask ? new Uint8Array(input.paddedOceanMask) : undefined;
+  const paddedRoadMaskCopy = input.paddedRoadMask ? new Uint8Array(input.paddedRoadMask) : undefined;
   const paddedHeightsCopy = input.paddedHeights ? new Float32Array(input.paddedHeights) : undefined;
 
   const transferables: Transferable[] = [rgbaCopy.buffer, maskCopy.buffer];
   if (oceanMaskCopy) transferables.push(oceanMaskCopy.buffer);
+  if (roadMaskCopy) transferables.push(roadMaskCopy.buffer);
   if (heightsCopy) transferables.push(heightsCopy.buffer);
   if (slopeCopy) transferables.push(slopeCopy.buffer);
   if (altitudeCopy) transferables.push(altitudeCopy.buffer);
   if (macroRgbaCopy) transferables.push(macroRgbaCopy.buffer);
   if (paddedMaskCopy) transferables.push(paddedMaskCopy.buffer);
   if (paddedOceanMaskCopy) transferables.push(paddedOceanMaskCopy.buffer);
+  if (paddedRoadMaskCopy) transferables.push(paddedRoadMaskCopy.buffer);
   if (paddedHeightsCopy) transferables.push(paddedHeightsCopy.buffer);
 
   try {
     return await new Promise<GroundBakeResult>((resolve, reject) => {
-      pendingBakes.set(id, { resolve, reject });
-      worker.postMessage(
+      slot.inflight++;
+      pendingBakes.set(id, { slot, resolve, reject });
+      slot.worker.postMessage(
         {
           id,
           rgbaBuffer: rgbaCopy.buffer,
@@ -1735,6 +1783,7 @@ export async function bakeNaturalGroundWithMaskAsync(input: GroundBakeInput): Pr
           maskBuffer: maskCopy.buffer,
           maskSize: input.maskSize,
           oceanMaskBuffer: oceanMaskCopy?.buffer,
+          roadMaskBuffer: roadMaskCopy?.buffer,
           heightsBuffer: heightsCopy?.buffer,
           heightSize: input.heightSize,
           slopeBuffer: slopeCopy?.buffer,
@@ -1746,6 +1795,7 @@ export async function bakeNaturalGroundWithMaskAsync(input: GroundBakeInput): Pr
           macroPad: input.macroPad,
           paddedMaskBuffer: paddedMaskCopy?.buffer,
           paddedOceanMaskBuffer: paddedOceanMaskCopy?.buffer,
+          paddedRoadMaskBuffer: paddedRoadMaskCopy?.buffer,
           maskPad: input.maskPad,
           paddedHeightsBuffer: paddedHeightsCopy?.buffer,
           heightPad: input.heightPad,
@@ -1759,8 +1809,17 @@ export async function bakeNaturalGroundWithMaskAsync(input: GroundBakeInput): Pr
       );
     });
   } catch {
+    pendingBakes.delete(id);
+    slot.inflight = Math.max(0, slot.inflight - 1);
     return bakeNaturalGroundWithMask(input);
   }
+}
+
+/**
+ * Returns the number of ground texture bakes currently in flight across the worker pool.
+ */
+export function getActiveGroundBakeCount(): number {
+  return pendingBakes.size;
 }
 
 /**

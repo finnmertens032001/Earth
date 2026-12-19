@@ -7,6 +7,7 @@ interface GroundBakeWorkerRequest {
   maskBuffer: ArrayBuffer;
   maskSize?: number;
   oceanMaskBuffer?: ArrayBuffer;
+  roadMaskBuffer?: ArrayBuffer;
   heightsBuffer?: ArrayBuffer;
   heightSize?: number;
   slopeBuffer?: ArrayBuffer;
@@ -18,6 +19,7 @@ interface GroundBakeWorkerRequest {
   macroPad?: number;
   paddedMaskBuffer?: ArrayBuffer;
   paddedOceanMaskBuffer?: ArrayBuffer;
+  paddedRoadMaskBuffer?: ArrayBuffer;
   maskPad?: number;
   paddedHeightsBuffer?: ArrayBuffer;
   heightPad?: number;
@@ -42,6 +44,7 @@ workerScope.onmessage = (e: MessageEvent<GroundBakeWorkerRequest>) => {
       mask: new Uint8Array(msg.maskBuffer),
       maskSize: msg.maskSize,
       oceanMask: msg.oceanMaskBuffer ? new Uint8Array(msg.oceanMaskBuffer) : undefined,
+      roadMask: msg.roadMaskBuffer ? new Uint8Array(msg.roadMaskBuffer) : undefined,
       heights: msg.heightsBuffer ? new Float32Array(msg.heightsBuffer) : undefined,
       heightSize: msg.heightSize,
       slope: msg.slopeBuffer ? new Float32Array(msg.slopeBuffer) : undefined,
@@ -53,6 +56,7 @@ workerScope.onmessage = (e: MessageEvent<GroundBakeWorkerRequest>) => {
       macroPad: msg.macroPad,
       paddedMask: msg.paddedMaskBuffer ? new Uint8Array(msg.paddedMaskBuffer) : undefined,
       paddedOceanMask: msg.paddedOceanMaskBuffer ? new Uint8Array(msg.paddedOceanMaskBuffer) : undefined,
+      paddedRoadMask: msg.paddedRoadMaskBuffer ? new Uint8Array(msg.paddedRoadMaskBuffer) : undefined,
       maskPad: msg.maskPad,
       paddedHeights: msg.paddedHeightsBuffer ? new Float32Array(msg.paddedHeightsBuffer) : undefined,
       heightPad: msg.heightPad,

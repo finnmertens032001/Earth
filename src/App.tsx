@@ -18,6 +18,7 @@ import {
 import {
   TerrainEngine,
   type HudSnapshot,
+  type QualityMode,
   type QualityPresetId,
   type TimePresetId,
   type WeatherType,
@@ -54,6 +55,28 @@ const INITIAL_HUD: HudSnapshot = {
   pointerLocked: false,
   maskDebug: false,
   fovDeg: 68,
+  perfDebug: false,
+  frameMs: 0,
+  drawCalls: 0,
+  triangles: 0,
+  texturesInMemory: 0,
+  texUpgradesInFlight: 0,
+  texUpgradesQueued: 0,
+  activeBakes: 0,
+  tileDownloadsInFlight: 0,
+  qualityMode: 'auto',
+  autoQualityLevel: 0,
+  autoQualityLabel: 'Auto L0 Nominal',
+  memoryBudgetLow: false,
+  chunkTexturesResident: 0,
+  chunkTexturesCap: 42,
+  vegPatchesResident: 0,
+  vegPatchesCap: 72,
+  waterTrusted: 0,
+  waterConnected: 0,
+  waterKept: 0,
+  waterRejected: 0,
+  waterValidatorMs: 0,
 };
 
 export default function App() {
@@ -73,6 +96,7 @@ function TerrainExplorerApp() {
   const [drawDist, setDrawDist] = useState(4);
   const [osmEnabled, setOsmEnabled] = useState(true);
   const [naturalGround, setNaturalGround] = useState(true);
+  const [qualityMode, setQualityMode] = useState<QualityMode>('auto');
   const [qualityPreset, setQualityPreset] = useState<QualityPresetId>('balanced');
   const [shadowsEnabled, setShadowsEnabled] = useState(QUALITY_PRESETS.balanced.shadowsEnabled);
   const [renderScale, setRenderScale] = useState(QUALITY_PRESETS.balanced.renderScale);
@@ -117,6 +141,7 @@ function TerrainExplorerApp() {
         reliefBoost: 0,
         canyonCarve: 40,
         vegDensity: 1.2,
+        qualityMode: 'auto',
         qualityPreset: 'balanced',
         shadowsEnabled: QUALITY_PRESETS.balanced.shadowsEnabled,
         timeHours: TIME_PRESET_HOURS.noon,
@@ -149,16 +174,18 @@ function TerrainExplorerApp() {
     };
   }, []);
 
-  const handleTeleport = (overrideCoords?: string) => {
+  const handleTeleport = (overrideCoords?: string): boolean => {
     const target = overrideCoords ?? coordInput;
     const ok = engineRef.current?.loadCoords(target);
     if (!ok) {
       setCoordError('Could not parse coordinates. Use decimal (e.g. 46.65, 25.03), DMS, or a Google Maps URL.');
+      return false;
     } else {
       if (overrideCoords) {
         setCoordInput(overrideCoords);
       }
       setCoordError(null);
+      return true;
     }
   };
 
@@ -171,12 +198,21 @@ function TerrainExplorerApp() {
     a.click();
   };
 
-  const handleQualityPresetChange = (presetId: QualityPresetId) => {
-    const preset = QUALITY_PRESETS[presetId];
-    setQualityPreset(presetId);
+  const handleQualityModeChange = (mode: QualityMode) => {
+    setQualityMode(mode);
+    if (mode === 'auto') {
+      engineRef.current?.setQualityMode('auto');
+      return;
+    }
+    const preset = QUALITY_PRESETS[mode];
+    setQualityPreset(mode);
     setShadowsEnabled(preset.shadowsEnabled);
     setRenderScale(preset.renderScale);
-    engineRef.current?.setQualityPreset(presetId);
+    engineRef.current?.setQualityPreset(mode);
+  };
+
+  const handleQualityPresetChange = (presetId: QualityPresetId) => {
+    handleQualityModeChange(presetId);
   };
 
   const activeTimeHours = clockMode === 'realtime' || timeSpeed > 0 ? hud.timeHours : timeHours;
@@ -193,6 +229,7 @@ function TerrainExplorerApp() {
         coordError={coordError}
         vegDensity={vegDensity}
         drawDist={drawDist}
+        qualityMode={qualityMode}
         qualityPreset={qualityPreset}
         shadowsEnabled={shadowsEnabled}
         renderScale={renderScale}
@@ -231,6 +268,7 @@ function TerrainExplorerApp() {
           setDrawDist(val);
           engineRef.current?.setDrawDist(val);
         }}
+        onQualityModeChange={handleQualityModeChange}
         onQualityPresetChange={handleQualityPresetChange}
         onShadowsToggle={(val) => {
           setShadowsEnabled(val);

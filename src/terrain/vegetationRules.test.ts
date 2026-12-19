@@ -133,16 +133,16 @@ test('chooseVegetationAt respects water guard, shoreline setback, slope, treelin
   // Sea-level flat water guard prevents vegetation even if biome mask missed glare
   assert.equal(chooseVegetationAt(10, 10, 100, 100, BiomeCell.Meadow, 0.2, 0.999, -28.22, true, 153.52, 0.2), null);
 
-  // Sheer cliff never spawns tall trees
+  // Sheer cliff never spawns trees or rocks
   for (let i = 0; i < 40; i++) {
     const d = chooseVegetationAt(i, i * 3, i * 15, i * 20, BiomeCell.Forest, 600, 0.4, 46, true);
-    assert.ok(!d || d.species === 'rock');
+    assert.equal(d, null);
   }
 
-  // Above treeline never spawns tall trees
+  // Above treeline never spawns tall trees or rocks
   for (let i = 0; i < 40; i++) {
     const d = chooseVegetationAt(i, i * 7, i * 15, i * 20, BiomeCell.Forest, 3200, 0.95, 46, true);
-    assert.ok(!d || d.species === 'shrub' || d.species === 'rock');
+    assert.ok(!d || d.species === 'shrub');
   }
 
   // New Mexico desert mesa spawns cacti & arid scrub (never palms)

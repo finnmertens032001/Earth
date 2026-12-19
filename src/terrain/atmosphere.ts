@@ -2,6 +2,7 @@ import * as Astronomy from 'astronomy-engine';
 import { clamp } from './math';
 
 export type QualityPresetId = 'potato' | 'balanced' | 'high';
+export type QualityMode = 'auto' | QualityPresetId;
 export type WeatherType = 'clear' | 'overcast' | 'rain' | 'snow';
 export type TimePresetId = 'dawn' | 'noon' | 'sunset' | 'night';
 export type SkyClockMode = 'custom' | 'realtime';

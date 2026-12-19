@@ -2,11 +2,15 @@ import { clamp } from './math';
 import { BiomeCell, MASK_SIZE } from './vegetationRules';
 import {
   decodeWaterTileFromPbf,
+  ROAD_CLASS_WIDTH_M,
+  resolveVectorRoadWidthM,
+  type DecodedRoadLine,
   type DecodedWaterTile,
   type TilePoint,
 } from './waterTileDecode';
 
-export type { DecodedWaterTile, TilePoint };
+export { ROAD_CLASS_WIDTH_M, resolveVectorRoadWidthM };
+export type { DecodedRoadLine, DecodedWaterTile, TilePoint };
 
 const OPENFREEMAP_TILEJSON_URL = 'https://tiles.openfreemap.org/planet';
 const WATER_CACHE_NAME = 'openfreemap-water-v1';
@@ -23,8 +27,10 @@ export interface ChunkVectorWaterResult {
   ok: boolean;
   waterBandMask: Uint8Array;
   oceanMask: Uint8Array;
+  roadMask: Uint8Array;
   waterPixelCount: number;
   oceanPixelCount: number;
+  roadPixelCount: number;
 }
 
 interface TileJsonResponse {
@@ -193,7 +199,7 @@ export async function fetchDecodedWaterTile(z: number, x: number, y: number): Pr
       try {
         const res = await fetchWithTimeout(url, TILE_TIMEOUT_MS);
         if (res.status === 204 || res.status === 404) {
-          const empty: DecodedWaterTile = { polygons: [], waterways: [] };
+          const empty: DecodedWaterTile = { polygons: [], waterways: [], roads: [] };
           setCachedTile(key, empty);
           return empty;
         }
@@ -365,20 +371,23 @@ export interface QuadrantTileEntry {
 }
 
 /**
- * Rasterizes the 4 z14 child OpenFreeMap tiles onto the chunk's 512x512 biomeMask (BiomeCell.Water)
- * and builds an ocean-class mask (`oceanMask`). Uses Canvas 2D `'evenodd'` in browser and pure JS fallback in Node.
+ * Rasterizes the 4 z14 child OpenFreeMap tiles onto the chunk's 512x512 biomeMask (BiomeCell.Water),
+ * ocean-class mask (`oceanMask`), and optional road/rail mask (`roadMask`).
+ * Uses Canvas 2D `'evenodd'` in browser and pure JS fallback in Node.
  */
 export function rasterizeVectorWaterTiles(
   quads: ReadonlyArray<QuadrantTileEntry>,
   chunkSizeM: number,
   biomeMask: Uint8Array,
   oceanMask: Uint8Array,
-  size: number = MASK_SIZE
-): { waterPixelCount: number; oceanPixelCount: number } {
+  size: number = MASK_SIZE,
+  roadMask?: Uint8Array
+): { waterPixelCount: number; oceanPixelCount: number; roadPixelCount: number } {
   const half = size * 0.5;
   const mppMask = Math.max(0.5, chunkSizeM / size);
   let waterPixelCount = 0;
   let oceanPixelCount = 0;
+  let roadPixelCount = 0;
 
   if (typeof document !== 'undefined') {
     // Browser path: Canvas 2D fill('evenodd') + round stroke
@@ -392,10 +401,13 @@ export function rasterizeVectorWaterTiles(
     wCtx.lineJoin = 'round';
 
     let hasOceanPolys = false;
+    let hasRoads = false;
     for (const q of quads) {
-      if (q.tile.polygons.some((p) => p.waterClass === 'ocean' || p.waterClass === 'sea')) {
+      if (!hasOceanPolys && q.tile.polygons.some((p) => p.waterClass === 'ocean' || p.waterClass === 'sea')) {
         hasOceanPolys = true;
-        break;
+      }
+      if (!hasRoads && roadMask && q.tile.roads && q.tile.roads.length > 0) {
+        hasRoads = true;
       }
     }
 
@@ -407,6 +419,18 @@ export function rasterizeVectorWaterTiles(
       oCtx = oceanCv.getContext('2d')!;
       oCtx.clearRect(0, 0, size, size);
       oCtx.fillStyle = '#ffffff';
+    }
+
+    let rCtx: CanvasRenderingContext2D | null = null;
+    let roadCv: HTMLCanvasElement | null = null;
+    if (hasRoads && roadMask) {
+      roadCv = document.createElement('canvas');
+      roadCv.width = roadCv.height = size;
+      rCtx = roadCv.getContext('2d')!;
+      rCtx.clearRect(0, 0, size, size);
+      rCtx.strokeStyle = '#ffffff';
+      rCtx.lineCap = 'round';
+      rCtx.lineJoin = 'round';
     }
 
     for (const q of quads) {
@@ -457,10 +481,30 @@ export function rasterizeVectorWaterTiles(
         }
         wCtx.stroke();
       }
+
+      if (rCtx && q.tile.roads) {
+        for (let i = 0; i < q.tile.roads.length; i++) {
+          const rd = q.tile.roads[i];
+          // Class width in meters + 1 px margin on each side (+2 px total stroke width)
+          const pxW = Math.max(1.2, rd.widthM / mppMask) + 2;
+          rCtx.lineWidth = pxW;
+          rCtx.beginPath();
+          for (let l = 0; l < rd.lines.length; l++) {
+            const pts = rd.lines[l];
+            if (pts.length < 2) continue;
+            rCtx.moveTo(qx + pts[0][0] * half, qy + pts[0][1] * half);
+            for (let p = 1; p < pts.length; p++) {
+              rCtx.lineTo(qx + pts[p][0] * half, qy + pts[p][1] * half);
+            }
+          }
+          rCtx.stroke();
+        }
+      }
     }
 
     const wData = wCtx.getImageData(0, 0, size, size).data;
     const oData = oCtx ? oCtx.getImageData(0, 0, size, size).data : null;
+    const rData = rCtx ? rCtx.getImageData(0, 0, size, size).data : null;
     for (let k = 0; k < size * size; k++) {
       if (wData[k * 4 + 3] >= 96) {
         biomeMask[k] = BiomeCell.Water;
@@ -470,8 +514,12 @@ export function rasterizeVectorWaterTiles(
         oceanMask[k] = 1;
         oceanPixelCount++;
       }
+      if (roadMask && rData && rData[k * 4 + 3] >= 64) {
+        roadMask[k] = 1;
+        roadPixelCount++;
+      }
     }
-    return { waterPixelCount, oceanPixelCount };
+    return { waterPixelCount, oceanPixelCount, roadPixelCount };
   }
 
   // Software fallback (Node tests)
@@ -499,6 +547,17 @@ export function rasterizeVectorWaterTiles(
         strokeLineOnGrid(waterTmp, pxPts, pxW, size, 1);
       }
     }
+
+    if (roadMask && q.tile.roads) {
+      for (let i = 0; i < q.tile.roads.length; i++) {
+        const rd = q.tile.roads[i];
+        const pxW = Math.max(1.2, rd.widthM / mppMask) + 2;
+        for (let l = 0; l < rd.lines.length; l++) {
+          const pxPts = rd.lines[l].map(([rx, ry]) => [qx + rx * half, qy + ry * half] as TilePoint);
+          strokeLineOnGrid(roadMask, pxPts, pxW, size, 1);
+        }
+      }
+    }
   }
 
   for (let k = 0; k < size * size; k++) {
@@ -507,12 +566,13 @@ export function rasterizeVectorWaterTiles(
       waterPixelCount++;
     }
     if (oceanMask[k] > 0) oceanPixelCount++;
+    if (roadMask && roadMask[k] > 0) roadPixelCount++;
   }
-  return { waterPixelCount, oceanPixelCount };
+  return { waterPixelCount, oceanPixelCount, roadPixelCount };
 }
 
 /**
- * Fetches the 4 z14 child OpenFreeMap vector tiles for a z13 terrain chunk and stamps water into its 512x512 masks.
+ * Fetches the 4 z14 child OpenFreeMap vector tiles for a z13 terrain chunk and stamps water and roads into its 512x512 masks.
  */
 export async function fetchAndRasterizeChunkVectorWater(
   z13x: number,
@@ -540,12 +600,14 @@ export async function fetchAndRasterizeChunkVectorWater(
   }
 
   const oceanMask = new Uint8Array(size * size);
-  const { waterPixelCount, oceanPixelCount } = rasterizeVectorWaterTiles(
+  const roadMask = new Uint8Array(size * size);
+  const { waterPixelCount, oceanPixelCount, roadPixelCount } = rasterizeVectorWaterTiles(
     quads,
     chunkSizeM,
     biomeMask,
     oceanMask,
-    size
+    size,
+    roadMask
   );
   const waterBandMask = buildWaterBandMask(biomeMask, size, true, 1);
 
@@ -553,8 +615,10 @@ export async function fetchAndRasterizeChunkVectorWater(
     ok: okCount > 0,
     waterBandMask,
     oceanMask,
+    roadMask,
     waterPixelCount,
     oceanPixelCount,
+    roadPixelCount,
   };
 }
 
@@ -629,6 +693,10 @@ export interface WaterFallbackInput {
   chunkSizeM: number;
   /** Optional known seed water grid (`size * size`, non-zero = water from vector tiles, ocean mask, DEM water, OSM). */
   seedWater?: Uint8Array | null;
+  /** Optional biome mask (`size * size`) computed BEFORE vector/OSM/DEM water stamping. */
+  biomeMask?: Uint8Array | null;
+  /** Optional rasterized road/rail mask (`size * size`, non-zero = road/rail). Trusted water always wins over roads. */
+  roadMask?: Uint8Array | null;
   outWater?: Uint8Array;
 }
 
@@ -653,11 +721,13 @@ export function detectWaterFallbackMask(input: WaterFallbackInput): WaterFallbac
   out.fill(0);
 
   const seed = input.seedWater;
+  const isSeed = new Uint8Array(n);
   let waterPixelCount = 0;
   if (seed) {
     for (let k = 0; k < n; k++) {
       if (seed[k] > 0) {
         out[k] = 1;
+        isSeed[k] = 1;
         waterPixelCount++;
       }
     }
@@ -849,7 +919,40 @@ export function detectWaterFallbackMask(input: WaterFallbackInput): WaterFallbac
     }
   }
 
-  // Flood-fill short shore alignment gaps from seed water across matching flat non-vegetated water pixels
+  // Requirement 1: Reject murky/dark candidates (cand = 2) inside or within 3 mask pixels
+  // of Excluded/urban cells from the pre-water biome mask (excluding pixels that are themselves
+  // water candidates so smooth unmapped natural ponds remain intact).
+  const biomeMask = input.biomeMask;
+  let urbanSeed: Uint8Array | null = null;
+  if (biomeMask && biomeMask.length === n) {
+    urbanSeed = new Uint8Array(n);
+    for (let k = 0; k < n; k++) {
+      if (biomeMask[k] === BiomeCell.Excluded && cand[k] === 0 && !out[k]) {
+        urbanSeed[k] = 1;
+      }
+    }
+    const urbanNear = dilateBinaryMaskSeparable(urbanSeed, size, 3);
+    for (let k = 0; k < n; k++) {
+      if (cand[k] === 2 && urbanNear[k]) {
+        cand[k] = 0;
+      }
+    }
+  }
+
+  // Reject any murky/dark fallback candidate inside roadMask or within 1 px of it.
+  // Trusted water (isSeed) is untouched and always wins over roads (e.g., rivers under bridges).
+  const roadMask = input.roadMask && input.roadMask.length === n ? input.roadMask : null;
+  const roadNear = roadMask ? dilateBinaryMaskSeparable(roadMask, size, 1) : null;
+  if (roadNear) {
+    for (let k = 0; k < n; k++) {
+      if (cand[k] === 2 && roadNear[k]) {
+        cand[k] = 0;
+      }
+    }
+  }
+
+  // Flood-fill short shore alignment gaps (at most 3 px) from seed water across matching flat
+  // non-vegetated water pixels; never expand into roadMask or urban cells.
   let fallbackPixelCount = 0;
   if (waterPixelCount > 0) {
     const queue = new Int32Array(n);
@@ -857,10 +960,10 @@ export function detectWaterFallbackMask(input: WaterFallbackInput): WaterFallbac
     const seedElev = new Float32Array(n);
     let qHead = 0;
     let qTail = 0;
-    const maxSealSteps = Math.max(4, Math.min(12, Math.round(size / 48)));
+    const maxSealSteps = 3;
 
     for (let k = 0; k < n; k++) {
-      if (out[k]) {
+      if (isSeed[k]) {
         seedDist[k] = 0;
         seedElev[k] = altArr ? altArr[k] : 0;
         queue[qTail++] = k;
@@ -881,6 +984,9 @@ export function detectWaterFallbackMask(input: WaterFallbackInput): WaterFallbac
       const tryNeighbor = (nx: number, ny: number) => {
         const nk = ny * size + nx;
         if (out[nk] || seedDist[nk] <= nd) return;
+        if (roadMask && roadMask[nk]) return;
+        if (roadNear && roadNear[nk] && cand[nk] !== 1) return;
+        if (urbanSeed && urbanSeed[nk]) return;
         const l = lumArr[nk];
         const c = chromaArr[nk];
         if (l > 175 || (l > 155 && c < 22)) return; // never expand into bright beaches/clouds/buildings
@@ -943,10 +1049,51 @@ export function detectWaterFallbackMask(input: WaterFallbackInput): WaterFallbac
     }
   }
 
+  // First pass: dark/murky (cand = 2) components touching seed water may ONLY accept pixels within
+  // 3 px geodesic distance of seed water AND passing the morphological thickness test (erode/dilate 2).
+  // Never accept an entire dark component simply because one pixel touches seed water (e.g. a road/bridge).
   const visited = new Uint8Array(n);
   const compQueue = new Int32Array(n);
   const compCells: number[] = [];
-  const minDarkMurkyComponent = Math.max(4, Math.min(10, Math.round((size * size) / 32768) + 4));
+  const standaloneCand = new Uint8Array(n);
+  const touchedNearSeed = new Uint8Array(n);
+  let hasTouchedNearSeed = false;
+
+  // Bounded geodesic distance (max 3 px) from seed water through water/cand=2 pixels (never crossing roadMask)
+  const MAX_TOUCH_GEODESIC_PX = 3;
+  const geoDist = new Uint8Array(n);
+  if (waterPixelCount > 0) {
+    geoDist.fill(255);
+    let gHead = 0;
+    let gTail = 0;
+    for (let k = 0; k < n; k++) {
+      if (isSeed[k]) {
+        geoDist[k] = 0;
+        compQueue[gTail++] = k;
+      }
+    }
+    while (gHead < gTail) {
+      const k = compQueue[gHead++];
+      const d = geoDist[k];
+      if (d >= MAX_TOUCH_GEODESIC_PX) continue;
+      const nd = d + 1;
+      const x = k % size;
+      const y = (k / size) | 0;
+      const step = (nx: number, ny: number) => {
+        const nk = ny * size + nx;
+        if (geoDist[nk] <= nd) return;
+        if (roadNear && roadNear[nk]) return;
+        if (urbanSeed && urbanSeed[nk]) return;
+        if (!out[nk] && cand[nk] === 0) return;
+        geoDist[nk] = nd;
+        compQueue[gTail++] = nk;
+      };
+      if (x > 0) step(x - 1, y);
+      if (x < size - 1) step(x + 1, y);
+      if (y > 0) step(x, y - 1);
+      if (y < size - 1) step(x, y + 1);
+    }
+  }
 
   for (let start = 0; start < n; start++) {
     if (out[start] || cand[start] !== 2 || visited[start]) continue;
@@ -979,19 +1126,266 @@ export function detectWaterFallbackMask(input: WaterFallbackInput): WaterFallbac
       if (y < size - 1) checkNb(x, y + 1);
     }
 
-    if (touchesExistingWater || compCells.length >= minDarkMurkyComponent) {
+    if (touchesExistingWater) {
       for (let i = 0; i < compCells.length; i++) {
         const ci = compCells[i];
-        if (!out[ci]) {
-          out[ci] = 1;
-          waterPixelCount++;
-          fallbackPixelCount++;
+        if (!out[ci] && geoDist[ci] <= MAX_TOUCH_GEODESIC_PX) {
+          touchedNearSeed[ci] = 1;
+          hasTouchedNearSeed = true;
+        }
+      }
+    } else {
+      for (let i = 0; i < compCells.length; i++) {
+        standaloneCand[compCells[i]] = 1;
+      }
+    }
+  }
+
+  if (hasTouchedNearSeed) {
+    // Thickness test (erode by 2 then dilate by 2) evaluated against seed water + near-seed candidates
+    // so thick embayments touching seed water remain intact while thin roads/cracks are removed.
+    const unionMask = new Uint8Array(n);
+    for (let k = 0; k < n; k++) {
+      if (isSeed[k] || out[k] || touchedNearSeed[k]) unionMask[k] = 1;
+    }
+    const erodedNear = erodeBinaryMaskSeparable(unionMask, size, 2);
+    const openedNear = dilateBinaryMaskSeparable(erodedNear, size, 2);
+    for (let k = 0; k < n; k++) {
+      if (touchedNearSeed[k] && openedNear[k] && !out[k]) {
+        out[k] = 1;
+        waterPixelCount++;
+        fallbackPixelCount++;
+      }
+    }
+  }
+
+  // Requirement 2: Reject standalone murky/dark candidates in busy 9x9 urban-texture areas
+  // (large 9x9 luminance range combined with high local sharp-edge density).
+  let hasStandalone = false;
+  for (let k = 0; k < n; k++) {
+    if (standaloneCand[k]) {
+      hasStandalone = true;
+      break;
+    }
+  }
+
+  if (hasStandalone) {
+    const busy9x9 = compute9x9UrbanBusyMask(lumArr, localContrast, size);
+    for (let k = 0; k < n; k++) {
+      if (standaloneCand[k] && busy9x9[k]) {
+        standaloneCand[k] = 0;
+      }
+    }
+
+    // Requirement 3: Morphological opening (erode by 2 then dilate by 2) removes thin linear
+    // shapes such as asphalt streets, ditches, and roads while keeping compact ponds/lakes.
+    const eroded = erodeBinaryMaskSeparable(standaloneCand, size, 2);
+    const opened = dilateBinaryMaskSeparable(eroded, size, 2);
+    for (let k = 0; k < n; k++) {
+      standaloneCand[k] = standaloneCand[k] && opened[k] ? 1 : 0;
+    }
+
+    // Requirement 4: Standalone murky/dark components must have >= 80 pixels,
+    // bounding box >= 6x6, and fill ratio > 0.45 of the bounding box.
+    const visitedStandalone = new Uint8Array(n);
+    const MIN_STANDALONE_PIXELS = 80;
+    const MIN_STANDALONE_BBOX = 6;
+    const MIN_STANDALONE_FILL = 0.45;
+
+    for (let start = 0; start < n; start++) {
+      if (!standaloneCand[start] || out[start] || visitedStandalone[start]) continue;
+      let qH = 0;
+      let qT = 0;
+      compCells.length = 0;
+      let minX = size;
+      let maxX = -1;
+      let minY = size;
+      let maxY = -1;
+      visitedStandalone[start] = 1;
+      compQueue[qT++] = start;
+
+      while (qH < qT) {
+        const idx = compQueue[qH++];
+        compCells.push(idx);
+        const x = idx % size;
+        const y = (idx / size) | 0;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+
+        const checkNb = (nx: number, ny: number) => {
+          const ni = ny * size + nx;
+          if (!visitedStandalone[ni] && standaloneCand[ni] && !out[ni]) {
+            visitedStandalone[ni] = 1;
+            compQueue[qT++] = ni;
+          }
+        };
+        if (x > 0) checkNb(x - 1, y);
+        if (x < size - 1) checkNb(x + 1, y);
+        if (y > 0) checkNb(x, y - 1);
+        if (y < size - 1) checkNb(x, y + 1);
+      }
+
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      const area = compCells.length;
+      if (
+        area >= MIN_STANDALONE_PIXELS &&
+        bw >= MIN_STANDALONE_BBOX &&
+        bh >= MIN_STANDALONE_BBOX &&
+        area > MIN_STANDALONE_FILL * bw * bh
+      ) {
+        for (let i = 0; i < area; i++) {
+          const ci = compCells[i];
+          if (!out[ci]) {
+            out[ci] = 1;
+            waterPixelCount++;
+            fallbackPixelCount++;
+          }
         }
       }
     }
   }
 
   return { waterMask: out, waterPixelCount, fallbackPixelCount };
+}
+
+function dilateBinaryMaskSeparable(src: Uint8Array, size: number, radius: number): Uint8Array {
+  const n = size * size;
+  const tmp = new Uint8Array(n);
+  const out = new Uint8Array(n);
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    let run = 0;
+    const initEnd = Math.min(size - 1, radius);
+    for (let x = 0; x <= initEnd; x++) run += src[row + x];
+    for (let x = 0; x < size; x++) {
+      tmp[row + x] = run > 0 ? 1 : 0;
+      const rem = x - radius;
+      const add = x + radius + 1;
+      if (rem >= 0) run -= src[row + rem];
+      if (add < size) run += src[row + add];
+    }
+  }
+  for (let x = 0; x < size; x++) {
+    let run = 0;
+    const initEnd = Math.min(size - 1, radius);
+    for (let y = 0; y <= initEnd; y++) run += tmp[y * size + x];
+    for (let y = 0; y < size; y++) {
+      out[y * size + x] = run > 0 ? 1 : 0;
+      const rem = y - radius;
+      const add = y + radius + 1;
+      if (rem >= 0) run -= tmp[rem * size + x];
+      if (add < size) run += tmp[add * size + x];
+    }
+  }
+  return out;
+}
+
+function erodeBinaryMaskSeparable(src: Uint8Array, size: number, radius: number): Uint8Array {
+  const n = size * size;
+  const tmp = new Uint8Array(n);
+  const out = new Uint8Array(n);
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    let zeros = 0;
+    const initEnd = Math.min(size - 1, radius);
+    for (let x = 0; x <= initEnd; x++) if (!src[row + x]) zeros++;
+    for (let x = 0; x < size; x++) {
+      tmp[row + x] = zeros === 0 ? 1 : 0;
+      const rem = x - radius;
+      const add = x + radius + 1;
+      if (rem >= 0 && !src[row + rem]) zeros--;
+      if (add < size && !src[row + add]) zeros++;
+    }
+  }
+  for (let x = 0; x < size; x++) {
+    let zeros = 0;
+    const initEnd = Math.min(size - 1, radius);
+    for (let y = 0; y <= initEnd; y++) if (!tmp[y * size + x]) zeros++;
+    for (let y = 0; y < size; y++) {
+      out[y * size + x] = zeros === 0 ? 1 : 0;
+      const rem = y - radius;
+      const add = y + radius + 1;
+      if (rem >= 0 && !tmp[rem * size + x]) zeros--;
+      if (add < size && !tmp[add * size + x]) zeros++;
+    }
+  }
+  return out;
+}
+
+/**
+ * Flags pixels in a 9x9 window (radius = 4) that exhibit urban-like texture:
+ * large luminance span (> 40) combined with high sharp-edge density (>= 30/81 pixels
+ * with 3x3 luminance contrast >= 24).
+ */
+function compute9x9UrbanBusyMask(
+  lumArr: Float32Array,
+  localContrast: Float32Array,
+  size: number
+): Uint8Array {
+  const n = size * size;
+  const r = 4;
+  const tmpMin = new Float32Array(n);
+  const tmpMax = new Float32Array(n);
+  const edge = new Uint8Array(n);
+  const tmpEdge = new Uint16Array(n);
+
+  for (let k = 0; k < n; k++) {
+    edge[k] = localContrast[k] >= 24 ? 1 : 0;
+  }
+
+  for (let y = 0; y < size; y++) {
+    const row = y * size;
+    let edgeSum = 0;
+    const initEnd = Math.min(size - 1, r);
+    for (let x = 0; x <= initEnd; x++) edgeSum += edge[row + x];
+    for (let x = 0; x < size; x++) {
+      const x0 = x > r ? x - r : 0;
+      const x1 = x + r < size ? x + r : size - 1;
+      let mn = lumArr[row + x0];
+      let mx = mn;
+      for (let xx = x0 + 1; xx <= x1; xx++) {
+        const v = lumArr[row + xx];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+      tmpMin[row + x] = mn;
+      tmpMax[row + x] = mx;
+      tmpEdge[row + x] = edgeSum;
+      const rem = x - r;
+      const add = x + r + 1;
+      if (rem >= 0) edgeSum -= edge[row + rem];
+      if (add < size) edgeSum += edge[row + add];
+    }
+  }
+
+  const busy = new Uint8Array(n);
+  for (let x = 0; x < size; x++) {
+    let edgeSum = 0;
+    const initEnd = Math.min(size - 1, r);
+    for (let y = 0; y <= initEnd; y++) edgeSum += tmpEdge[y * size + x];
+    for (let y = 0; y < size; y++) {
+      const y0 = y > r ? y - r : 0;
+      const y1 = y + r < size ? y + r : size - 1;
+      let mn = tmpMin[y0 * size + x];
+      let mx = tmpMax[y0 * size + x];
+      for (let yy = y0 + 1; yy <= y1; yy++) {
+        const idx = yy * size + x;
+        if (tmpMin[idx] < mn) mn = tmpMin[idx];
+        if (tmpMax[idx] > mx) mx = tmpMax[idx];
+      }
+      if (mx - mn > 40 && edgeSum >= 30) {
+        busy[y * size + x] = 1;
+      }
+      const rem = y - r;
+      const add = y + r + 1;
+      if (rem >= 0) edgeSum -= tmpEdge[rem * size + x];
+      if (add < size) edgeSum += tmpEdge[add * size + x];
+    }
+  }
+  return busy;
 }
 
 const EDT_BIG = 1e9;

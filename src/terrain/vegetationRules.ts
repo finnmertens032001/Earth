@@ -484,36 +484,15 @@ function chooseVegetationBaseAt(
   const r3 = hash2(gx + 193, gz + 241);
   const grove = fbm2(wx * 0.011, wz * 0.011);
 
-  // 1. Sheer vertical cliffs (> ~53 deg): occasional rock boulders only
+  // 1. Sheer vertical cliffs (> ~53 deg): no vegetation or boulders
   if (normalY < 0.60) {
-    if ((biome === BiomeCell.Rock || biome === BiomeCell.AridScrub) && r1 < 0.22) {
-      return {
-        species: 'rock',
-        scale: 0.7 + r2 * 1.4,
-        yaw: r3 * Math.PI * 2,
-        tiltX: (r1 - 0.5) * 0.35,
-        tiltZ: (r2 - 0.5) * 0.35,
-        hueShift: biome === BiomeCell.AridScrub ? -0.18 : 0,
-        satShift: biome === BiomeCell.AridScrub ? 0.12 : 0,
-        lightShift: (r3 - 0.5) * 0.12,
-      };
-    }
     return null;
   }
 
   // 2. Steep slopes (normalY 0.60..0.76)
   if (normalY < 0.76) {
     if (biome === BiomeCell.Rock || r1 < 0.32) {
-      return {
-        species: 'rock',
-        scale: 0.65 + r2 * 1.25,
-        yaw: r3 * Math.PI * 2,
-        tiltX: (r1 - 0.5) * 0.3,
-        tiltZ: (r2 - 0.5) * 0.3,
-        hueShift: biome === BiomeCell.AridScrub ? -0.18 : 0,
-        satShift: biome === BiomeCell.AridScrub ? 0.1 : 0,
-        lightShift: (r3 - 0.5) * 0.1,
-      };
+      return null;
     }
     if (biome === BiomeCell.Forest && altRatio < 0.98 && r2 < 0.42) {
       const slopeSp: VegetationSpecies =
@@ -548,19 +527,10 @@ function chooseVegetationBaseAt(
     return null;
   }
 
-  // 3. Above alpine/polar treeline: tundra shrubs & boulders only
+  // 3. Above alpine/polar treeline: tundra shrubs only
   if (altRatio > 1.05 || tempC < -1.5) {
-    if (biome === BiomeCell.Rock && r1 < 0.32) {
-      return {
-        species: 'rock',
-        scale: 0.7 + r2 * 1.3,
-        yaw: r3 * Math.PI * 2,
-        tiltX: (r1 - 0.5) * 0.25,
-        tiltZ: (r2 - 0.5) * 0.25,
-        hueShift: 0,
-        satShift: 0,
-        lightShift: (r3 - 0.5) * 0.1,
-      };
+    if (biome === BiomeCell.Rock) {
+      return null;
     }
     if (altRatio < 1.18 && (biome === BiomeCell.Shrub || biome === BiomeCell.Forest) && r2 < 0.35) {
       return {
@@ -620,18 +590,9 @@ function chooseVegetationBaseAt(
           lightShift: 0.06 + (r1 - 0.5) * 0.08,
         };
       }
-      // Red-rock / sandstone boulders
+      // Skip boulder slots
       if (r1 < 0.58) {
-        return {
-          species: 'rock',
-          scale: 0.55 + r2 * 0.9,
-          yaw: r3 * Math.PI * 2,
-          tiltX: (r1 - 0.5) * 0.22,
-          tiltZ: (r2 - 0.5) * 0.22,
-          hueShift: -0.18,
-          satShift: 0.12,
-          lightShift: (r3 - 0.5) * 0.1,
-        };
+        return null;
       }
       // Sparse golden dry desert bunchgrass
       if (isNearField && r2 < 0.48) {
@@ -665,16 +626,7 @@ function chooseVegetationBaseAt(
       };
     }
     if (r1 < 0.34) {
-      return {
-        species: 'rock',
-        scale: 0.55 + r2 * 0.85,
-        yaw: r3 * Math.PI * 2,
-        tiltX: (r1 - 0.5) * 0.22,
-        tiltZ: (r2 - 0.5) * 0.22,
-        hueShift: -0.14,
-        satShift: 0.08,
-        lightShift: (r3 - 0.5) * 0.1,
-      };
+      return null;
     }
     if (isNearField && r2 < 0.38) {
       return {
@@ -693,18 +645,6 @@ function chooseVegetationBaseAt(
 
   // 6. Exposed neutral rock / scree
   if (biome === BiomeCell.Rock) {
-    if (r1 < 0.28) {
-      return {
-        species: 'rock',
-        scale: 0.6 + r2 * 1.1,
-        yaw: r3 * Math.PI * 2,
-        tiltX: (r1 - 0.5) * 0.25,
-        tiltZ: (r2 - 0.5) * 0.25,
-        hueShift: 0,
-        satShift: 0,
-        lightShift: (r3 - 0.5) * 0.12,
-      };
-    }
     return null;
   }
 
@@ -768,17 +708,15 @@ function chooseVegetationBaseAt(
       else species = 'broadleaf';
     }
 
-    if (r3 > 0.94) species = 'rock';
+    if (r3 > 0.94) return null;
     else if (r3 > 0.85) species = 'shrub';
 
     const scale =
-      species === 'rock'
-        ? 0.55 + r2 * 0.75
-        : species === 'shrub'
-          ? 0.7 + r2 * 0.6
-          : species === 'palm'
-            ? 0.75 + r2 * 0.55
-            : 0.68 + r2 * 0.78 + grove * 0.22;
+      species === 'shrub'
+        ? 0.7 + r2 * 0.6
+        : species === 'palm'
+          ? 0.75 + r2 * 0.55
+          : 0.68 + r2 * 0.78 + grove * 0.22;
 
     return {
       species,

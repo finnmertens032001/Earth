@@ -11,6 +11,7 @@ import {
   rasterizeVectorWaterTiles,
   WaterBandCell,
 } from './waterMask';
+import { decodeWaterTileFromPbf } from './waterTileDecode';
 import { TILE_RES } from './math';
 import { computeOceanDataBuffer, DEM_WATER_COASTAL_SEA } from './oceanAtlas';
 import { updateOceanDataTexture } from './water';
@@ -49,6 +50,7 @@ test('rasterizeVectorWaterTiles stamps z14 water polygons with island holes and 
             },
           ],
           waterways: [],
+          roads: [],
         },
       },
       {
@@ -81,6 +83,7 @@ test('rasterizeVectorWaterTiles stamps z14 water polygons with island holes and 
               ],
             },
           ],
+          roads: [],
         },
       },
     ],
@@ -317,6 +320,406 @@ test('detectWaterFallbackMask combines seed water, shore-gap flood fill, and fla
   assert.equal(res.waterMask[10 * size + 45], 0, 'Sloped hillside blue feature must not be flagged as water');
   assert.equal(res.waterMask[56 * size + 10], 0, 'Sloped green forest must stay land');
   assert.ok(res.fallbackPixelCount > 0);
+});
+
+test('detectWaterFallbackMask rejects 512x512 flat city grid of 2px dark grey streets between lighter blocks', () => {
+  const size = 512;
+  const hSize = 256;
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  const heights = new Float32Array(hSize * hSize).fill(82.0);
+  const biomeMask = new Uint8Array(size * size).fill(BiomeCell.Excluded);
+
+  for (let y = 0; y < size; y++) {
+    const isHStreet = (y % 24) < 2;
+    for (let x = 0; x < size; x++) {
+      const isVStreet = (x % 24) < 2;
+      const k4 = (y * size + x) * 4;
+      if (isHStreet || isVStreet) {
+        // Smooth dark-grey asphalt street
+        rgba[k4] = 56;
+        rgba[k4 + 1] = 58;
+        rgba[k4 + 2] = 60;
+      } else {
+        // Lighter urban block / concrete / roofs
+        rgba[k4] = 162;
+        rgba[k4 + 1] = 158;
+        rgba[k4 + 2] = 150;
+      }
+      rgba[k4 + 3] = 255;
+    }
+  }
+
+  const res = detectWaterFallbackMask({
+    rgba,
+    rgbaSize: size,
+    size,
+    heights,
+    heightSize: hSize,
+    chunkSizeM: 1280,
+    seedWater: new Uint8Array(size * size),
+    biomeMask,
+  });
+
+  assert.equal(res.fallbackPixelCount, 0, `Expected zero fallback water pixels on city street grid, got ${res.fallbackPixelCount}`);
+  assert.equal(res.waterPixelCount, 0);
+
+  // Even without biomeMask, 9x9 edge density + morphological opening + component rules must reject all streets
+  const resNoBiome = detectWaterFallbackMask({
+    rgba,
+    rgbaSize: size,
+    size,
+    heights,
+    heightSize: hSize,
+    chunkSizeM: 1280,
+    seedWater: new Uint8Array(size * size),
+  });
+  assert.equal(
+    resNoBiome.fallbackPixelCount,
+    0,
+    `Expected zero fallback water pixels without biomeMask, got ${resNoBiome.fallbackPixelCount}`
+  );
+});
+
+test('detectWaterFallbackMask detects a standalone 14x14 smooth dark pond with no seed water', () => {
+  const size = 64;
+  const hSize = 64;
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  const heights = new Float32Array(hSize * hSize).fill(110.0);
+  const biomeMask = new Uint8Array(size * size).fill(BiomeCell.Meadow);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const k = y * size + x;
+      const k4 = k * 4;
+      const inPond = x >= 24 && x < 38 && y >= 24 && y < 38; // exact 14x14 pond
+      if (inPond) {
+        rgba[k4] = 40;
+        rgba[k4 + 1] = 52;
+        rgba[k4 + 2] = 54;
+        biomeMask[k] = BiomeCell.Excluded; // mirrors computeBiomeMaskFromImageData marking smooth dark water Excluded
+      } else {
+        rgba[k4] = 92;
+        rgba[k4 + 1] = 128;
+        rgba[k4 + 2] = 64;
+      }
+      rgba[k4 + 3] = 255;
+    }
+  }
+
+  const res = detectWaterFallbackMask({
+    rgba,
+    rgbaSize: size,
+    size,
+    heights,
+    heightSize: hSize,
+    chunkSizeM: 1280,
+    seedWater: new Uint8Array(size * size),
+    biomeMask,
+  });
+
+  assert.equal(res.waterMask[31 * size + 31], 1, 'Center of 14x14 dark pond must be detected');
+  assert.ok(res.fallbackPixelCount >= 80, `Expected >= 80 detected pond pixels, got ${res.fallbackPixelCount}`);
+  assert.equal(res.waterMask[5 * size + 5], 0, 'Surrounding meadow must stay land');
+});
+
+test('detectWaterFallbackMask limits touching dark thin channel to <= 3 px from seed water and rejects beyond', () => {
+  const size = 64;
+  const hSize = 64;
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  const heights = new Float32Array(hSize * hSize).fill(12.0);
+  const seedWater = new Uint8Array(size * size);
+  const biomeMask = new Uint8Array(size * size).fill(BiomeCell.Meadow);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const k = y * size + x;
+      const k4 = k * 4;
+      const inSeedLake = x >= 2 && x <= 14 && y >= 22 && y <= 40;
+      const inChannel = x >= 15 && x <= 42 && y >= 30 && y <= 32; // 3px wide dark channel touching seed lake
+      if (inSeedLake || inChannel) {
+        rgba[k4] = 44;
+        rgba[k4 + 1] = 46;
+        rgba[k4 + 2] = 48;
+        if (inSeedLake) seedWater[k] = 1;
+        biomeMask[k] = BiomeCell.Excluded;
+      } else {
+        rgba[k4] = 98;
+        rgba[k4 + 1] = 134;
+        rgba[k4 + 2] = 72;
+      }
+      rgba[k4 + 3] = 255;
+    }
+  }
+
+  const res = detectWaterFallbackMask({
+    rgba,
+    rgbaSize: size,
+    size,
+    heights,
+    heightSize: hSize,
+    chunkSizeM: 1280,
+    seedWater,
+    biomeMask,
+  });
+
+  // Beyond 3 px geodesic distance from seed water (x > 17), the thin dark channel must NOT become water.
+  assert.equal(res.waterMask[31 * size + 10], 1, 'Seed lake must remain water');
+  assert.equal(res.waterMask[31 * size + 18], 0, 'Channel 4 px from seed water must not become water');
+  assert.equal(res.waterMask[31 * size + 30], 0, 'Mid-channel must not become water');
+  assert.equal(res.waterMask[31 * size + 40], 0, 'Far end of thin channel must not become water');
+  assert.equal(res.waterMask[20 * size + 30], 0, 'Meadow beside channel must stay land');
+});
+
+test('(a) 3-px dark road crossing a 4-px seed creek on flat terrain stays dry while creek stays water', () => {
+  const size = 64;
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  const heights = new Float32Array(size * size).fill(15.0);
+  const seedWater = new Uint8Array(size * size);
+  const roadMask = new Uint8Array(size * size);
+  const biomeMask = new Uint8Array(size * size).fill(BiomeCell.Meadow);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const k = y * size + x;
+      const k4 = k * 4;
+      const inCreek = y >= 30 && y <= 33; // 4-px creek in seed water
+      const inRoad = x >= 30 && x <= 32;  // 3-px dark asphalt road crossing creek
+      if (inCreek) seedWater[k] = 1;
+      if (inRoad) roadMask[k] = 1;
+
+      if (inCreek || inRoad) {
+        rgba[k4] = 44;
+        rgba[k4 + 1] = 46;
+        rgba[k4 + 2] = 48;
+      } else {
+        rgba[k4] = 96;
+        rgba[k4 + 1] = 132;
+        rgba[k4 + 2] = 74;
+      }
+      rgba[k4 + 3] = 255;
+    }
+  }
+
+  const res = detectWaterFallbackMask({
+    rgba,
+    rgbaSize: size,
+    size,
+    heights,
+    heightSize: size,
+    chunkSizeM: 640,
+    seedWater,
+    biomeMask,
+    roadMask,
+  });
+
+  // Creek stays water everywhere (including inside the bridge crossing where roadMask overlaps seedWater)
+  for (let x = 0; x < size; x++) {
+    assert.equal(res.waterMask[31 * size + x], 1, `Creek pixel at x=${x} must stay water`);
+  }
+  // Road outside the creek must NOT become water
+  for (let y = 0; y < size; y++) {
+    if (y >= 30 && y <= 33) continue;
+    assert.equal(res.waterMask[y * size + 31], 0, `Road pixel at y=${y} must not become water`);
+  }
+});
+
+test('(b) long dark road touching a lake at one end must not become water beyond 3 px from lake', () => {
+  const size = 96;
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  const heights = new Float32Array(size * size).fill(10.0);
+  const seedWater = new Uint8Array(size * size);
+  const biomeMask = new Uint8Array(size * size).fill(BiomeCell.Meadow);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const k = y * size + x;
+      const k4 = k * 4;
+      const inLake = x >= 4 && x <= 20 && y >= 32 && y <= 60;
+      const inRoad = x >= 21 && x <= 90 && y >= 44 && y <= 48; // 5px wide unmapped dark road touching lake
+      if (inLake || inRoad) {
+        rgba[k4] = 48;
+        rgba[k4 + 1] = 50;
+        rgba[k4 + 2] = 52;
+        if (inLake) seedWater[k] = 1;
+      } else {
+        rgba[k4] = 102;
+        rgba[k4 + 1] = 136;
+        rgba[k4 + 2] = 74;
+      }
+      rgba[k4 + 3] = 255;
+    }
+  }
+
+  // Run even WITHOUT roadMask to verify the <=3px geodesic cap itself blocks road flooding
+  const res = detectWaterFallbackMask({
+    rgba,
+    rgbaSize: size,
+    size,
+    heights,
+    heightSize: size,
+    chunkSizeM: 960,
+    seedWater,
+    biomeMask,
+  });
+
+  assert.equal(res.waterMask[46 * size + 12], 1, 'Lake must stay water');
+  for (let x = 24; x <= 90; x++) {
+    for (let y = 44; y <= 48; y++) {
+      assert.equal(res.waterMask[y * size + x], 0, `Road pixel (${x},${y}) beyond 3 px from lake must stay dry`);
+    }
+  }
+});
+
+test('(c) road over a vector river (bridge) leaves the river as water and keeps road dry', () => {
+  const size = 64;
+  const biomeMask = new Uint8Array(size * size).fill(BiomeCell.Meadow);
+  const oceanMask = new Uint8Array(size * size);
+  const roadMask = new Uint8Array(size * size);
+
+  rasterizeVectorWaterTiles(
+    [
+      {
+        dx: 0,
+        dy: 0,
+        tile: {
+          polygons: [],
+          waterways: [
+            {
+              waterwayClass: 'river',
+              widthM: 32,
+              lines: [
+                [
+                  [0.0, 0.5],
+                  [1.0, 0.5],
+                ],
+              ],
+            },
+          ],
+          roads: [
+            {
+              roadClass: 'motorway',
+              widthM: 25,
+              bridge: true,
+              lines: [
+                [
+                  [0.5, 0.0],
+                  [0.5, 1.0],
+                ],
+              ],
+            },
+          ],
+        },
+      },
+    ],
+    640,
+    biomeMask,
+    oceanMask,
+    size,
+    roadMask
+  );
+
+  const seedWater = new Uint8Array(size * size);
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  for (let k = 0; k < size * size; k++) {
+    if (biomeMask[k] === BiomeCell.Water) seedWater[k] = 1;
+    const isDark = seedWater[k] > 0 || roadMask[k] > 0;
+    rgba[k * 4] = isDark ? 44 : 98;
+    rgba[k * 4 + 1] = isDark ? 46 : 134;
+    rgba[k * 4 + 2] = isDark ? 48 : 70;
+    rgba[k * 4 + 3] = 255;
+  }
+
+  const res = detectWaterFallbackMask({
+    rgba,
+    rgbaSize: size,
+    size,
+    heights: new Float32Array(size * size).fill(20),
+    heightSize: size,
+    chunkSizeM: 640,
+    seedWater,
+    roadMask,
+  });
+
+  // Under the bridge (quadrant (0,0) center: x=16, y=16), river MUST stay water
+  assert.equal(seedWater[16 * size + 16], 1, 'Vector river under bridge must be seeded');
+  assert.equal(roadMask[16 * size + 16], 1, 'Bridge road must be rasterized into roadMask');
+  assert.equal(res.waterMask[16 * size + 16], 1, 'River under bridge must remain water');
+  // Road away from the river (x=16, y=4) must stay dry
+  assert.equal(roadMask[4 * size + 16], 1, 'Approach road must be in roadMask');
+  assert.equal(res.waterMask[4 * size + 16], 0, 'Approach road must not become water');
+});
+
+test('(d) decodeWaterTileFromPbf decodes transportation layer roads, class widths, and bridge flag', () => {
+  // Minimal MVT v2 protobuf encoder helpers (wire types: 0 varint, 2 length-delimited)
+  const encodeVarint = (v: number): number[] => {
+    const out: number[] = [];
+    let n = v >>> 0;
+    while (n >= 0x80) {
+      out.push((n & 0x7f) | 0x80);
+      n >>>= 7;
+    }
+    out.push(n);
+    return out;
+  };
+  const tag = (field: number, wire: number) => encodeVarint((field << 3) | wire);
+  const bytes = (field: number, payload: number[]) => [
+    ...tag(field, 2),
+    ...encodeVarint(payload.length),
+    ...payload,
+  ];
+  const str = (field: number, s: string) => bytes(field, Array.from(new TextEncoder().encode(s)));
+  const uint = (field: number, v: number) => [...tag(field, 0), ...encodeVarint(v)];
+  const zigzag = (n: number) => ((n << 1) ^ (n >> 31)) >>> 0;
+  const cmd = (id: number, count: number) => (id & 0x7) | (count << 3);
+
+  const encodeValueString = (s: string) => bytes(4, str(1, s));
+  const encodeLineFeature = (id: number, tags: number[], x0: number, y0: number, dx: number, dy: number) => {
+    const geom = [cmd(1, 1), zigzag(x0), zigzag(y0), cmd(2, 1), zigzag(dx), zigzag(dy)];
+    const geomBytes = geom.flatMap(encodeVarint);
+    const tagBytes = tags.flatMap(encodeVarint);
+    return bytes(2, [
+      ...uint(1, id),
+      ...bytes(2, tagBytes),
+      ...uint(3, 2), // LineString
+      ...bytes(4, geomBytes),
+    ]);
+  };
+
+  // keys: [0]="class", [1]="brunnel"
+  // values: [0]="motorway", [1]="bridge", [2]="minor", [3]="rail"
+  const layerPayload = [
+    ...uint(15, 2),
+    ...str(1, 'transportation'),
+    ...encodeLineFeature(1, [0, 0, 1, 1], 0, 2048, 4096, 0), // motorway bridge
+    ...encodeLineFeature(2, [0, 2], 1024, 0, 0, 4096),       // minor road
+    ...encodeLineFeature(3, [0, 3], 0, 1024, 4096, 1024),    // rail line
+    ...str(3, 'class'),
+    ...str(3, 'brunnel'),
+    ...encodeValueString('motorway'),
+    ...encodeValueString('bridge'),
+    ...encodeValueString('minor'),
+    ...encodeValueString('rail'),
+    ...uint(5, 4096),
+  ];
+  const tileBytes = new Uint8Array(bytes(3, layerPayload));
+  const decoded = decodeWaterTileFromPbf(tileBytes.buffer);
+
+  assert.equal(decoded.polygons.length, 0);
+  assert.equal(decoded.waterways.length, 0);
+  assert.equal(decoded.roads.length, 3);
+
+  assert.equal(decoded.roads[0].roadClass, 'motorway');
+  assert.equal(decoded.roads[0].widthM, 25);
+  assert.equal(decoded.roads[0].bridge, true);
+  assert.equal(decoded.roads[0].lines[0][0][1], 0.5);
+
+  assert.equal(decoded.roads[1].roadClass, 'minor');
+  assert.equal(decoded.roads[1].widthM, 8);
+  assert.equal(decoded.roads[1].bridge, false);
+
+  assert.equal(decoded.roads[2].roadClass, 'rail');
+  assert.equal(decoded.roads[2].widthM, 8);
+  assert.equal(decoded.roads[2].bridge, false);
 });
 
 test('computeExactEuclideanDistanceSq computes exact 2D squared distances', () => {
