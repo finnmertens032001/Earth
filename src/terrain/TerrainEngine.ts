@@ -53,6 +53,11 @@ import {
 } from './waterMask';
 import { validateFallbackWaterMask } from './waterValidator';
 import {
+  computeChunkRockinessField,
+  generateRockLibraryData,
+  ROCK_TYPE_COUNT,
+} from './rockLibrary';
+import {
   appendRiverRibbonToBuffers,
   BBox2D,
   bboxOverlaps,
@@ -201,6 +206,8 @@ export interface HudSnapshot {
   ready: boolean;
   pointerLocked: boolean;
   maskDebug: boolean;
+  /** 0 = off, 1 = biomes/water origin, 2 = rockiness, 3 = rock type */
+  maskDebugMode: number;
   fovDeg: number;
   perfDebug: boolean;
   frameMs: number;
@@ -308,6 +315,7 @@ interface ChunkData {
   texDowngraded?: boolean;
   placeholderTex?: THREE.CanvasTexture | null;
   texUpgrading?: boolean;
+  rockFieldTex?: THREE.DataTexture | null;
 }
 
 const OCEAN_TEX_SIZE = 768;
@@ -501,6 +509,9 @@ export class TerrainEngine {
   private shadowFrameCounter = 0;
   private cloudNoiseWorker: Worker | null = null;
   private cloudNoiseReady = false;
+  private rockLibraryWorker: Worker | null = null;
+  private rockLibraryReady = false;
+  private rockLibraryRequestedSize = 0;
   private lastShadowTargetX = 1e9;
   private lastShadowTargetY = 1e9;
   private lastShadowTargetZ = 1e9;
@@ -623,13 +634,22 @@ export class TerrainEngine {
   private dummyMaskTex: THREE.DataTexture;
   private dummyDryWaterTex: THREE.DataTexture;
   private dummyDeepWaterTex: THREE.DataTexture;
+  private dummyRockFieldTex: THREE.DataTexture;
+  private rockAlbedoArr: THREE.DataArrayTexture;
+  private rockNormalHeightArr: THREE.DataArrayTexture;
   private maskDebug = false;
+  private maskDebugMode = 0;
   private terrainUniforms: {
     noiseTex: { value: THREE.CanvasTexture };
     uShaderQuality: { value: number };
     uMaskDebug: { value: number };
+    uMaskDebugMode: { value: number };
     uOceanActive: { value: number };
     uZoomScale: { value: number };
+    uRockAlbedoArr: { value: THREE.DataArrayTexture };
+    uRockNormalHeightArr: { value: THREE.DataArrayTexture };
+    uRockLibraryReady: { value: number };
+    uRockLat: { value: number };
     uSunDir: { value: THREE.Vector3 };
     uSunGlow: { value: THREE.Color };
     uSunDirectVis: { value: number };
@@ -1160,13 +1180,56 @@ export class TerrainEngine {
     this.dummyDeepWaterTex.magFilter = THREE.LinearFilter;
     this.dummyDeepWaterTex.generateMipmaps = false;
     this.dummyDeepWaterTex.needsUpdate = true;
+    this.dummyRockFieldTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.dummyRockFieldTex.minFilter = THREE.LinearFilter;
+    this.dummyRockFieldTex.magFilter = THREE.LinearFilter;
+    this.dummyRockFieldTex.generateMipmaps = false;
+    this.dummyRockFieldTex.needsUpdate = true;
+
+    const dummyRockAlbedoData = new Uint8Array(ROCK_TYPE_COUNT * 4);
+    const dummyRockNHData = new Uint8Array(ROCK_TYPE_COUNT * 4);
+    for (let i = 0; i < ROCK_TYPE_COUNT; i++) {
+      dummyRockAlbedoData[i * 4] = 160;
+      dummyRockAlbedoData[i * 4 + 1] = 156;
+      dummyRockAlbedoData[i * 4 + 2] = 148;
+      dummyRockAlbedoData[i * 4 + 3] = 255;
+      dummyRockNHData[i * 4] = 128;
+      dummyRockNHData[i * 4 + 1] = 128;
+      dummyRockNHData[i * 4 + 2] = 255;
+      dummyRockNHData[i * 4 + 3] = 128;
+    }
+    this.rockAlbedoArr = new THREE.DataArrayTexture(dummyRockAlbedoData, 1, 1, ROCK_TYPE_COUNT);
+    this.rockAlbedoArr.format = THREE.RGBAFormat;
+    this.rockAlbedoArr.type = THREE.UnsignedByteType;
+    this.rockAlbedoArr.wrapS = THREE.RepeatWrapping;
+    this.rockAlbedoArr.wrapT = THREE.RepeatWrapping;
+    this.rockAlbedoArr.minFilter = THREE.LinearFilter;
+    this.rockAlbedoArr.magFilter = THREE.LinearFilter;
+    this.rockAlbedoArr.generateMipmaps = false;
+    this.rockAlbedoArr.needsUpdate = true;
+
+    this.rockNormalHeightArr = new THREE.DataArrayTexture(dummyRockNHData, 1, 1, ROCK_TYPE_COUNT);
+    this.rockNormalHeightArr.format = THREE.RGBAFormat;
+    this.rockNormalHeightArr.type = THREE.UnsignedByteType;
+    this.rockNormalHeightArr.wrapS = THREE.RepeatWrapping;
+    this.rockNormalHeightArr.wrapT = THREE.RepeatWrapping;
+    this.rockNormalHeightArr.minFilter = THREE.LinearFilter;
+    this.rockNormalHeightArr.magFilter = THREE.LinearFilter;
+    this.rockNormalHeightArr.generateMipmaps = false;
+    this.rockNormalHeightArr.needsUpdate = true;
+
     this.foliageUniforms.uCloudShadowMap.value = this.cloudShadowRT.texture;
     this.terrainUniforms = {
       noiseTex: this.noiseUniform,
       uShaderQuality: { value: preset.shaderQuality },
       uMaskDebug: { value: 0 },
+      uMaskDebugMode: { value: 0 },
       uOceanActive: { value: 0 },
       uZoomScale: { value: 1.0 },
+      uRockAlbedoArr: { value: this.rockAlbedoArr },
+      uRockNormalHeightArr: { value: this.rockNormalHeightArr },
+      uRockLibraryReady: { value: 0 },
+      uRockLat: { value: 46.0 },
       uSunDir: this.foliageUniforms.uSunDir,
       uSunGlow: this.foliageUniforms.uSunGlow,
       uSunDirectVis: { value: 1.0 },
@@ -1463,6 +1526,7 @@ export class TerrainEngine {
     const parsed = parseCoords(config.coords) || [46.6535098, 25.0293113];
     this.load(parsed[0], parsed[1]);
     this.initCloudNoiseAsync();
+    this.initRockLibraryAsync();
     this.scheduleNextTick();
   }
 
@@ -1605,6 +1669,124 @@ export class TerrainEngine {
       });
     } catch {
       window.setTimeout(runSyncFallback, 60);
+    }
+  }
+
+  private getRockAnisotropy(): number {
+    const q = this.terrainUniforms.uShaderQuality.value;
+    if (q < 0.5) return 1;
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    if (q < 1.5) return Math.min(4, maxAniso);
+    return Math.min(8, maxAniso);
+  }
+
+  private applyRockTextureAnisotropy(): void {
+    if (!this.rockLibraryReady) return;
+    const aniso = this.getRockAnisotropy();
+    if (this.rockAlbedoArr.anisotropy !== aniso) {
+      this.rockAlbedoArr.anisotropy = aniso;
+      this.rockAlbedoArr.needsUpdate = true;
+    }
+    if (this.rockNormalHeightArr.anisotropy !== aniso) {
+      this.rockNormalHeightArr.anisotropy = aniso;
+      this.rockNormalHeightArr.needsUpdate = true;
+    }
+  }
+
+  private initRockLibraryAsync(): void {
+    const wantSmall = this.qualityPreset === 'potato' || this.memoryBudget.isLowMemory;
+    const size = wantSmall ? 256 : 512;
+    if (this.rockLibraryReady && this.rockLibraryRequestedSize === size) return;
+    this.rockLibraryRequestedSize = size;
+
+    const applyLibrary = (texSize: number, layers: number, albedo: Uint8Array, normalHeight: Uint8Array) => {
+      if (this.disposed) return;
+      const aniso = this.getRockAnisotropy();
+
+      const nextAlbedo = new THREE.DataArrayTexture(albedo, texSize, texSize, layers);
+      nextAlbedo.format = THREE.RGBAFormat;
+      nextAlbedo.type = THREE.UnsignedByteType;
+      nextAlbedo.colorSpace = THREE.SRGBColorSpace;
+      nextAlbedo.wrapS = THREE.RepeatWrapping;
+      nextAlbedo.wrapT = THREE.RepeatWrapping;
+      nextAlbedo.minFilter = THREE.LinearMipmapLinearFilter;
+      nextAlbedo.magFilter = THREE.LinearFilter;
+      nextAlbedo.generateMipmaps = true;
+      nextAlbedo.anisotropy = aniso;
+      nextAlbedo.unpackAlignment = 1;
+      nextAlbedo.needsUpdate = true;
+
+      const nextNH = new THREE.DataArrayTexture(normalHeight, texSize, texSize, layers);
+      nextNH.format = THREE.RGBAFormat;
+      nextNH.type = THREE.UnsignedByteType;
+      nextNH.colorSpace = THREE.NoColorSpace;
+      nextNH.wrapS = THREE.RepeatWrapping;
+      nextNH.wrapT = THREE.RepeatWrapping;
+      nextNH.minFilter = THREE.LinearMipmapLinearFilter;
+      nextNH.magFilter = THREE.LinearFilter;
+      nextNH.generateMipmaps = true;
+      nextNH.anisotropy = aniso;
+      nextNH.unpackAlignment = 1;
+      nextNH.needsUpdate = true;
+
+      const oldAlbedo = this.rockAlbedoArr;
+      const oldNH = this.rockNormalHeightArr;
+      this.rockAlbedoArr = nextAlbedo;
+      this.rockNormalHeightArr = nextNH;
+      this.terrainUniforms.uRockAlbedoArr.value = nextAlbedo;
+      this.terrainUniforms.uRockNormalHeightArr.value = nextNH;
+      this.terrainUniforms.uRockLibraryReady.value = 1;
+      this.rockLibraryReady = true;
+
+      oldAlbedo.dispose();
+      oldNH.dispose();
+    };
+
+    const runSyncFallback = () => {
+      if (this.disposed) return;
+      const lib = generateRockLibraryData(Math.min(256, size));
+      applyLibrary(lib.size, lib.layers, lib.albedo, lib.normalHeight);
+    };
+
+    if (typeof Worker === 'undefined') {
+      window.setTimeout(runSyncFallback, 80);
+      return;
+    }
+
+    try {
+      if (this.rockLibraryWorker) {
+        this.rockLibraryWorker.terminate();
+        this.rockLibraryWorker = null;
+      }
+      const worker = new Worker(new URL('./rockLibraryWorker.ts', import.meta.url), { type: 'module' });
+      this.rockLibraryWorker = worker;
+      worker.onmessage = (
+        e: MessageEvent<{
+          size?: number;
+          layers?: number;
+          albedoBuffer?: ArrayBuffer;
+          normalHeightBuffer?: ArrayBuffer;
+          error?: string;
+        }>
+      ) => {
+        worker.terminate();
+        if (this.rockLibraryWorker === worker) this.rockLibraryWorker = null;
+        if (this.disposed) return;
+        const d = e.data;
+        if (d.size && d.layers && d.albedoBuffer && d.normalHeightBuffer) {
+          applyLibrary(d.size, d.layers, new Uint8Array(d.albedoBuffer), new Uint8Array(d.normalHeightBuffer));
+        } else {
+          runSyncFallback();
+        }
+      };
+      worker.onerror = () => {
+        worker.terminate();
+        if (this.rockLibraryWorker === worker) this.rockLibraryWorker = null;
+        runSyncFallback();
+      };
+      worker.postMessage({ size });
+    } catch {
+      window.setTimeout(runSyncFallback, 80);
     }
   }
 
@@ -2044,6 +2226,7 @@ export class TerrainEngine {
     this.skyUniforms.uShaderQuality.value = preset.shaderQuality;
     this.starUniforms.uShaderQuality.value = preset.shaderQuality;
     this.starPoints.geometry.setDrawRange(0, preset.maxStars);
+    this.applyRockTextureAnisotropy();
 
     this.handleResize();
 
@@ -2092,6 +2275,7 @@ export class TerrainEngine {
     this.skyUniforms.uShaderQuality.value = cfg.shaderQuality;
     this.starUniforms.uShaderQuality.value = cfg.shaderQuality;
     this.starPoints.geometry.setDrawRange(0, preset.maxStars);
+    this.applyRockTextureAnisotropy();
 
     if (prevCloudQuality !== cfg.cloudQuality) {
       this.setCloudQuality(cfg.cloudQuality);
@@ -2343,14 +2527,21 @@ export class TerrainEngine {
     this.emitHud(true);
   }
 
-  public setMaskDebug(enabled: boolean): void {
-    this.maskDebug = enabled;
-    this.terrainUniforms.uMaskDebug.value = enabled ? 1 : 0;
+  public setMaskDebugMode(mode: number): void {
+    const next = ((Math.round(mode) % 4) + 4) % 4;
+    this.maskDebugMode = next;
+    this.maskDebug = next > 0;
+    this.terrainUniforms.uMaskDebug.value = next > 0 ? 1 : 0;
+    this.terrainUniforms.uMaskDebugMode.value = next;
     this.emitHud(true);
   }
 
+  public setMaskDebug(enabled: boolean): void {
+    this.setMaskDebugMode(enabled ? 1 : 0);
+  }
+
   public toggleMaskDebug(): void {
-    this.setMaskDebug(!this.maskDebug);
+    this.setMaskDebugMode((this.maskDebugMode + 1) % 4);
   }
 
   public setPerfDebug(enabled: boolean): void {
@@ -3983,22 +4174,43 @@ export class TerrainEngine {
     return tex;
   }
 
+  private createRockFieldTexture(data: Uint8Array, size = 256): THREE.DataTexture {
+    const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    tex.flipY = false;
+    tex.unpackAlignment = 1;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
   private terrainMaterial(
     map: THREE.Texture,
     maskTex?: THREE.DataTexture | null,
     waterTexUniform?: { value: THREE.DataTexture } | null,
-    waterOriginTex?: THREE.DataTexture | null
+    waterOriginTex?: THREE.DataTexture | null,
+    rockFieldTex?: THREE.DataTexture | null
   ): THREE.MeshLambertMaterial {
     const m = new THREE.MeshLambertMaterial({ map, side: THREE.FrontSide });
-    m.customProgramCacheKey = () => 'terrain-shader-v11';
+    m.customProgramCacheKey = () => 'terrain-shader-v12';
     m.onBeforeCompile = (sh) => {
       sh.uniforms.noiseTex = this.terrainUniforms.noiseTex;
       sh.uniforms.uShaderQuality = this.terrainUniforms.uShaderQuality;
       sh.uniforms.uMaskDebug = this.terrainUniforms.uMaskDebug;
+      sh.uniforms.uMaskDebugMode = this.terrainUniforms.uMaskDebugMode;
       sh.uniforms.uOceanActive = this.terrainUniforms.uOceanActive;
       sh.uniforms.uZoomScale = this.terrainUniforms.uZoomScale;
+      sh.uniforms.uRockAlbedoArr = this.terrainUniforms.uRockAlbedoArr;
+      sh.uniforms.uRockNormalHeightArr = this.terrainUniforms.uRockNormalHeightArr;
+      sh.uniforms.uRockLibraryReady = this.terrainUniforms.uRockLibraryReady;
+      sh.uniforms.uRockLat = this.terrainUniforms.uRockLat;
       sh.uniforms.uMaskTex = { value: maskTex ?? this.dummyMaskTex };
       sh.uniforms.uWaterOriginTex = { value: waterOriginTex ?? this.dummyMaskTex };
+      sh.uniforms.uRockFieldTex = { value: rockFieldTex ?? this.dummyRockFieldTex };
       sh.uniforms.uWaterTex = waterTexUniform ?? { value: this.dummyDryWaterTex };
       sh.uniforms.uWaterNormalTex = this.waterUniforms.uWaterNormalTex;
       sh.uniforms.uTime = this.waterUniforms.uTime;
@@ -4037,10 +4249,16 @@ export class TerrainEngine {
           uniform sampler2D noiseTex;
           uniform sampler2D uMaskTex;
           uniform sampler2D uWaterOriginTex;
+          uniform sampler2D uRockFieldTex;
           uniform sampler2D uWaterTex;
           uniform sampler2D uWaterNormalTex;
+          uniform sampler2DArray uRockAlbedoArr;
+          uniform sampler2DArray uRockNormalHeightArr;
+          uniform float uRockLibraryReady;
+          uniform float uRockLat;
           uniform float uShaderQuality;
           uniform float uMaskDebug;
+          uniform float uMaskDebugMode;
           uniform float uOceanActive;
           uniform float uZoomScale;
           uniform float uTime;
@@ -4087,6 +4305,188 @@ export class TerrainEngine {
             if (id < 4.5) return vec3(0.56, 0.58, 0.62); // Rock = grey
             if (id < 5.5) return vec3(0.84, 0.68, 0.40); // AridScrub = tan
             return vec3(0.10, 0.44, 0.96);               // Water = blue
+          }
+
+          vec3 rockTypeDebugColor(float id) {
+            if (id < 0.5) return vec3(0.91, 0.88, 0.74); // Pale Limestone
+            if (id < 1.5) return vec3(0.38, 0.46, 0.58); // Dark Limestone
+            if (id < 2.5) return vec3(0.84, 0.66, 0.64); // Granite
+            if (id < 3.5) return vec3(0.91, 0.54, 0.24); // Sandstone
+            if (id < 4.5) return vec3(0.28, 0.31, 0.42); // Basalt
+            if (id < 5.5) return vec3(0.32, 0.68, 0.72); // Slate
+            if (id < 6.5) return vec3(0.72, 0.23, 0.20); // Scoria
+            if (id < 7.5) return vec3(0.97, 0.97, 0.95); // Chalk / Marble
+            return vec3(0.67, 0.82, 0.35);               // Scree / Talus
+          }
+
+          float rockHash21(vec2 p) {
+            p = fract(p * vec2(123.34, 456.21));
+            p += dot(p, p + 45.32);
+            return fract(p.x * p.y);
+          }
+
+          float rockNoise2(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            vec2 u = f * f * (3.0 - 2.0 * f);
+            float a = rockHash21(i);
+            float b = rockHash21(i + vec2(1.0, 0.0));
+            float c = rockHash21(i + vec2(0.0, 1.0));
+            float d = rockHash21(i + vec2(1.0, 1.0));
+            return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+          }
+
+          vec2 rot2(vec2 p, float a) {
+            float c = cos(a);
+            float s = sin(a);
+            return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+          }
+
+          // Stochastic per-cell UV lookup on High (breaks tiling visibly across giant cliff walls)
+          vec4 sampleRockArrStoch(sampler2DArray arr, vec2 uv, float layer, bool softBlend) {
+            if (!softBlend) {
+              vec2 cell = floor(uv);
+              vec2 off = vec2(rockHash21(cell), rockHash21(cell + 17.3));
+              return texture(arr, vec3(uv + off * 0.5, layer));
+            }
+            vec2 cell = floor(uv);
+            vec2 f = fract(uv);
+            vec2 w = smoothstep(0.18, 0.82, f);
+            float h00 = rockHash21(cell);
+            float h10 = rockHash21(cell + vec2(1.0, 0.0));
+            float h01 = rockHash21(cell + vec2(0.0, 1.0));
+            float h11 = rockHash21(cell + vec2(1.0, 1.0));
+            vec2 uv00 = rot2(uv, h00 * 6.283185) + vec2(h00, h10);
+            vec2 uv10 = rot2(uv, h10 * 6.283185) + vec2(h10, h01);
+            vec2 uv01 = rot2(uv, h01 * 6.283185) + vec2(h01, h11);
+            vec2 uv11 = rot2(uv, h11 * 6.283185) + vec2(h11, h00);
+            vec4 s0 = mix(texture(arr, vec3(uv00, layer)), texture(arr, vec3(uv10, layer)), w.x);
+            vec4 s1 = mix(texture(arr, vec3(uv01, layer)), texture(arr, vec3(uv11, layer)), w.x);
+            return mix(s0, s1, w.y);
+          }
+
+          float sstep(float e0, float e1, float x) {
+            float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+            return t * t * (3.0 - 2.0 * t);
+          }
+
+          // World-space geology selector mirroring chooseRockMix (returns top 3 bedrock ids & weights)
+          void chooseRockMixGLSL(
+            vec3 macroCol, float lat, float alt, vec2 wxz,
+            out vec3 ids, out vec3 wts
+          ) {
+            vec3 rgb = macroCol * 255.0;
+            float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
+            float maxC = max(rgb.r, max(rgb.g, rgb.b));
+            float minC = min(rgb.r, min(rgb.g, rgb.b));
+            float sat = maxC > 1.0 ? (maxC - minC) / maxC : 0.0;
+            float warmth = (rgb.r - rgb.b) / 255.0;
+            float redness = (rgb.r - 0.5 * (rgb.g + rgb.b)) / 255.0;
+            float absLat = abs(lat);
+
+            float geoL = rockNoise2(wxz / 3600.0 + vec2(13.7, -7.3));
+            float geoM = rockNoise2(wxz / 1500.0 + vec2(-41.2, 29.5));
+            float geoB = geoL * 0.65 + geoM * 0.35;
+            float warp = rockNoise2(wxz / 220.0 + vec2(5.1, -11.9)) * 38.0;
+            float sCoarse = sin((alt + warp) / 160.0 * 6.283185) * 0.5 + 0.5;
+            float sFine = sin((alt + warp * 0.45) / 28.0 * 6.283185) * 0.5 + 0.5;
+            float strata = sCoarse * 0.65 + sFine * 0.35;
+
+            float darkF = sstep(130.0, 52.0, lum);
+            float brightF = sstep(145.0, 222.0, lum);
+            float neutF = sstep(0.32, 0.06, sat);
+            float warmF = sstep(0.03, 0.22, warmth);
+            float redF = sstep(0.04, 0.19, redness);
+            float coolLat = sstep(32.0, 66.0, absLat);
+            float hiAlt = sstep(900.0, 3200.0, alt);
+
+            float sc[8];
+            sc[0] = 0.58 + neutF * 0.65 + sstep(105.0, 195.0, lum) * 0.55 + sstep(0.30, 0.72, geoB) * 0.52 + strata * 0.32 - darkF * 0.45 - redF * 0.35;
+            sc[1] = 0.26 + neutF * 0.42 + sstep(160.0, 78.0, lum) * 0.42 + hiAlt * 0.32 + (1.0 - geoB) * 0.45 + (1.0 - strata) * 0.28;
+            sc[2] = 0.30 + neutF * 0.48 + sstep(0.45, 0.75, geoM) * 0.62 + hiAlt * 0.45 + coolLat * 0.25 + sstep(80.0, 145.0, lum) * sstep(225.0, 155.0, lum) * 0.35;
+            sc[3] = 0.10 + warmF * 1.45 + redF * 0.85 + strata * 0.42 + sstep(0.28, 0.62, geoL) * 0.24 - coolLat * 0.22;
+            sc[4] = 0.05 + darkF * 1.38 + neutF * 0.35 + sstep(0.48, 0.85, 1.0 - geoL) * 0.30 - brightF * 0.55 - warmF * 0.35;
+            sc[5] = 0.08 + darkF * 0.78 + coolLat * 0.48 + sstep(0.30, 0.72, 1.0 - geoM) * 0.46 + sstep(0.05, -0.05, warmth) * 0.30 + sFine * 0.25;
+            sc[6] = 0.02 + darkF * redF * 2.45 + sstep(105.0, 50.0, lum) * sstep(0.06, 0.20, warmth) * 1.05 + sstep(0.68, 0.92, geoM) * 0.25 - brightF * 0.80;
+            sc[7] = 0.02 + sstep(168.0, 232.0, lum) * 1.85 + neutF * sstep(155.0, 220.0, lum) * 0.85 + sstep(0.55, 0.85, sCoarse) * 0.25 - darkF * 0.80 - redF * 0.50;
+
+            float w0 = 0.0, w1 = 0.0, w2 = 0.0;
+            float i0 = 0.0, i1 = 1.0, i2 = 2.0;
+            for (int k = 0; k < 8; k++) {
+              float s = max(0.0, sc[k]);
+              float sh = s * s * s;
+              if (sh > w0) {
+                w2 = w1; i2 = i1;
+                w1 = w0; i1 = i0;
+                w0 = sh; i0 = float(k);
+              } else if (sh > w1) {
+                w2 = w1; i2 = i1;
+                w1 = sh; i1 = float(k);
+              } else if (sh > w2) {
+                w2 = sh; i2 = float(k);
+              }
+            }
+            float sum = max(1e-5, w0 + w1 + w2);
+            ids = vec3(i0, i1, i2);
+            wts = vec3(w0, w1, w2) / sum;
+          }
+
+          // Sample albedo (+ optional normal/height) with planar or triplanar projection (bedding axis horizontal, streaks vertical)
+          void sampleRockLayer(
+            float layer, vec3 wp, vec3 wn, float scaleM, float rotAngle,
+            bool useTriplanar, bool wantNormal, bool stochBlend,
+            out vec3 outAlb, out float outH, out vec3 outNormW
+          ) {
+            float invS = 1.0 / scaleM;
+            vec2 uvXZ = rot2(wp.xz * invS, rotAngle);
+            if (!useTriplanar) {
+              outAlb = texture(uRockAlbedoArr, vec3(uvXZ, layer)).rgb;
+              if (wantNormal) {
+                vec4 nh = texture(uRockNormalHeightArr, vec3(uvXZ, layer));
+                outH = nh.a;
+                vec2 tn = nh.rg * 2.0 - 1.0;
+                float tz = max(0.15, nh.b * 2.0 - 1.0);
+                outNormW = normalize(vec3(tn.x, tz, tn.y));
+              } else {
+                outH = 0.5;
+                outNormW = wn;
+              }
+              return;
+            }
+            vec3 aw = pow(abs(wn), vec3(4.0));
+            aw /= max(1e-4, aw.x + aw.y + aw.z);
+
+            // Side faces keep V mapped to world Y so horizontal strata stay level and vertical fractures run straight down
+            vec2 uvXY = vec2(wp.x * invS + rotAngle * 0.37, wp.y * invS);
+            vec2 uvZY = vec2(wp.z * invS - rotAngle * 0.29, wp.y * invS);
+
+            vec3 aX = aw.x > 0.01 ? sampleRockArrStoch(uRockAlbedoArr, uvZY, layer, stochBlend).rgb : vec3(0.0);
+            vec3 aY = aw.y > 0.01 ? sampleRockArrStoch(uRockAlbedoArr, uvXZ, layer, stochBlend).rgb : vec3(0.0);
+            vec3 aZ = aw.z > 0.01 ? sampleRockArrStoch(uRockAlbedoArr, uvXY, layer, stochBlend).rgb : vec3(0.0);
+            outAlb = aX * aw.x + aY * aw.y + aZ * aw.z;
+
+            if (wantNormal) {
+              vec4 nhX = aw.x > 0.01 ? sampleRockArrStoch(uRockNormalHeightArr, uvZY, layer, stochBlend) : vec4(0.5, 0.5, 1.0, 0.5);
+              vec4 nhY = aw.y > 0.01 ? sampleRockArrStoch(uRockNormalHeightArr, uvXZ, layer, stochBlend) : vec4(0.5, 0.5, 1.0, 0.5);
+              vec4 nhZ = aw.z > 0.01 ? sampleRockArrStoch(uRockNormalHeightArr, uvXY, layer, stochBlend) : vec4(0.5, 0.5, 1.0, 0.5);
+              outH = nhX.a * aw.x + nhY.a * aw.y + nhZ.a * aw.z;
+
+              vec3 tX = vec3(nhX.rg * 2.0 - 1.0, max(0.15, nhX.b * 2.0 - 1.0));
+              vec3 tY = vec3(nhY.rg * 2.0 - 1.0, max(0.15, nhY.b * 2.0 - 1.0));
+              vec3 tZ = vec3(nhZ.rg * 2.0 - 1.0, max(0.15, nhZ.b * 2.0 - 1.0));
+
+              // Whiteout blend mapped to world space
+              vec3 nX = vec3(tX.z * sign(wn.x), tX.y, tX.x);
+              vec3 nY = vec3(tY.x, tY.z * sign(wn.y), tY.y);
+              vec3 nZ = vec3(tZ.x, tZ.y, tZ.z * sign(wn.z));
+              outNormW = normalize(nX * aw.x + nY * aw.y + nZ * aw.z);
+            } else {
+              float hX = aw.x > 0.01 ? texture(uRockNormalHeightArr, vec3(uvZY, layer)).a : 0.5;
+              float hY = aw.y > 0.01 ? texture(uRockNormalHeightArr, vec3(uvXZ, layer)).a : 0.5;
+              float hZ = aw.z > 0.01 ? texture(uRockNormalHeightArr, vec3(uvXY, layer)).a : 0.5;
+              outH = hX * aw.x + hY * aw.y + hZ * aw.z;
+              outNormW = wn;
+            }
           }`
         )
         .replace(
@@ -4095,8 +4495,10 @@ export class TerrainEngine {
           float zoomS = max(1.0, uZoomScale);
           // Dynamic texture LOD bias: very far terrain samples lower mip levels while mesh geometry stays full LOD
           float farTexBias = smoothstep(720.0 * zoomS, 2800.0 * zoomS, camD) * 2.2;
+          vec3 macroBaseCol = vec3(0.5);
           #ifdef USE_MAP
             vec4 sampledDiffuseColor = texture2D( map, vMapUv, farTexBias );
+            macroBaseCol = sampledDiffuseColor.rgb;
             diffuseColor *= sampledDiffuseColor;
           #endif
           float dm = 1.0 - smoothstep(150.0 * zoomS, 720.0 * zoomS, camD);
@@ -4104,9 +4506,11 @@ export class TerrainEngine {
           float waterSdf = 0.0;
           float waterCov = 0.0;
           float waterDepth01 = 0.0;
+          float rockPerturbed = 0.0;
+          vec3 rockNormalW = normalize(vWNorm);
 
           if (uShaderQuality < 0.5) {
-            // Potato PC preset: keep exact original single noise tap + legacy shallow seabed (zero extra per-pixel work)
+            // Potato PC preset: single noise tap + legacy shallow seabed
             if (dm > 0.001) {
               float n1 = texture2D(noiseTex, vWP.xz * 0.06).r;
               diffuseColor.rgb *= mix(1.0, 0.80 + 0.40 * n1, dm);
@@ -4121,7 +4525,7 @@ export class TerrainEngine {
               diffuseColor.rgb = mix(diffuseColor.rgb, seabedCol, wetBand * 0.86);
             }
           } else {
-            // Medium / High preset: linearly filtered water SDF/depth texture + smooth shoreline
+            // Balanced / High preset: linearly filtered water SDF/depth texture + smooth shoreline
             vec2 waterSample = texture2D(uWaterTex, clamp(vMaskUv, 0.0, 1.0)).rg;
             waterSdf = waterSample.r;
             waterCov = smoothstep(0.47, 0.535, waterSdf);
@@ -4129,63 +4533,221 @@ export class TerrainEngine {
             float wetBank = smoothstep(0.30, 0.50, waterSdf) * (1.0 - waterCov);
 
             if (waterCov < 0.999) {
-              float grn = diffuseColor.g - max(diffuseColor.r, diffuseColor.b);
-              float rockA = clamp(smoothstep(0.80, 0.60, vNy) * (1.0 - smoothstep(0.0, 0.012, grn)) + smoothstep(0.55, 0.40, vNy), 0.0, 1.0);
-              float lum = dot(diffuseColor.rgb, vec3(0.3, 0.59, 0.11));
-
               if (dm > 0.001) {
                 vec2 p = vWP.xz;
                 float n0 = texture2D(noiseTex, p * 0.03).r;
                 float n1 = texture2D(noiseTex, p * 0.12).r;
                 float n2 = texture2D(noiseTex, p * 0.70).r;
                 float nn = n0 * 0.45 + n1 * 0.30 + n2 * 0.25;
-                diffuseColor.rgb *= mix(1.0, 0.58 + 0.84 * nn, dm);
-
-                if (rockA > 0.01) {
-                  vec2 rp = vec2(vWP.x + vWP.z, vWP.y);
-                  float rn = texture2D(noiseTex, rp * vec2(0.08, 0.05)).r * 0.5 + texture2D(noiseTex, rp * vec2(0.25, 0.12)).r * 0.3 + texture2D(noiseTex, rp * vec2(0.9, 0.6)).r * 0.2;
-                  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.50, 0.47, 0.42) * (0.42 + 0.96 * rn) * (0.55 + 1.9 * lum), rockA * (0.6 + 0.4 * dm));
-                }
-
-                // High preset: micro-bump relief against sun direction
-                if (uShaderQuality > 1.5) {
-                  float nx = texture2D(noiseTex, (p + vec2(0.8, 0.0)) * 0.16).r - n1;
-                  float nz = texture2D(noiseTex, (p + vec2(0.0, 0.8)) * 0.16).r - n1;
-                  vec3 bumpN = normalize(vWNorm + vec3(nx, 0.0, nz) * (0.55 + rockA * 0.95));
-                  float bumpLight = clamp(dot(bumpN, uSunDir), 0.15, 1.25) / max(0.25, clamp(dot(vWNorm, uSunDir), 0.15, 1.25));
-                  diffuseColor.rgb *= mix(1.0, clamp(bumpLight, 0.75, 1.25), dm * 0.7);
-                }
-              } else if (rockA > 0.01) {
-                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.45, 0.42, 0.38) * (0.55 + 1.9 * lum), rockA * 0.6);
+                diffuseColor.rgb *= mix(1.0, 0.64 + 0.72 * nn, dm * (uShaderQuality > 1.5 ? 0.88 : 1.0));
               }
-
               // Subtle slope crevice grounding + natural damp bank darkening right at water's edge
-              diffuseColor.rgb *= (0.90 + 0.10 * clamp(vNy, 0.0, 1.0)) * mix(1.0, 0.68, wetBank * 0.72);
+              diffuseColor.rgb *= (0.92 + 0.08 * clamp(vNy, 0.0, 1.0)) * mix(1.0, 0.68, wetBank * 0.72);
             }
           }
 
-          if (uMaskDebug > 0.5) {
+          // Texture-only rock realism overhaul (single-tap rockiness field with branch guard for non-rock pixels)
+          float rockFade = 1.0 - smoothstep(420.0 * zoomS, 600.0 * zoomS, camD);
+          if (uRockLibraryReady > 0.5 && waterCov < 0.995 && rockFade > 0.005 && uMaskDebugMode < 0.5) {
+            vec4 rf = texture2D(uRockFieldTex, clamp(vMaskUv, 0.0, 1.0));
+            float rockiness = rf.r;
+            if (rockiness > 0.04) {
+              float rockScree = rf.b;
+              float rockWeather = rf.a;
+              float rockMidFade = 1.0 - smoothstep(200.0 * zoomS, 420.0 * zoomS, camD);
+              float rockFineFade = 1.0 - smoothstep(55.0 * zoomS, 175.0 * zoomS, camD);
+              vec3 wn = normalize(vWNorm);
+              bool steepFace = wn.y < 0.74;
+
+              // Macro albedo modulation so huge rock faces never repeat uniformly
+              float macroMod = 0.84 + 0.32 * rockNoise2(vWP.xz * 0.0085 + vec2(vWP.y * 0.006, 3.1));
+
+              if (uShaderQuality < 0.5) {
+                // Potato: 1 rock type, 1 planar sample, no normal map
+                float domLayer = rockScree > 0.58 ? 8.0 : floor(rf.g * 8.0 + 0.5);
+                vec3 albP;
+                float hP;
+                vec3 nP;
+                sampleRockLayer(domLayer, vWP, wn, 10.0, 0.17, false, false, false, albP, hP, nP);
+                albP *= macroMod;
+                vec3 tinted = mix(albP, albP * clamp(macroBaseCol * 1.45 + 0.35, 0.65, 1.25), 0.24);
+                diffuseColor.rgb = mix(diffuseColor.rgb, tinted, rockiness * rockFade * (1.0 - waterCov));
+              } else if (uShaderQuality < 1.5) {
+                // Balanced: 2 types, triplanar albedo, normal derived from height (dFdx/dFdy)
+                vec3 ids;
+                vec3 wts;
+                chooseRockMixGLSL(macroBaseCol, uRockLat, vWP.y, vWP.xz, ids, wts);
+                float wSum2 = max(1e-4, wts.x + wts.y);
+                float w0 = wts.x / wSum2;
+                float w1 = wts.y / wSum2;
+
+                vec3 albC0, albC1, nDum;
+                float hC0, hC1;
+                sampleRockLayer(ids.x, vWP, wn, 40.0, 0.23, steepFace, false, false, albC0, hC0, nDum);
+                sampleRockLayer(ids.y, vWP, wn, 40.0, 0.23, steepFace, false, false, albC1, hC1, nDum);
+                vec3 alb = albC0 * w0 + albC1 * w1;
+                float rockH = hC0 * w0 + hC1 * w1;
+
+                if (rockMidFade > 0.01) {
+                  vec3 albM;
+                  float hM;
+                  sampleRockLayer(ids.x, vWP, wn, 7.0, 1.13, steepFace, false, false, albM, hM, nDum);
+                  alb = mix(alb, alb * (0.58 + 0.84 * dot(albM, vec3(0.333))) + (albM - alb) * 0.58, rockMidFade * 0.72);
+                  rockH = mix(rockH, hM, rockMidFade * 0.58);
+                }
+
+                if (rockScree > 0.04) {
+                  vec3 albS;
+                  float hS;
+                  sampleRockLayer(8.0, vWP, wn, 6.5, 0.51, false, false, false, albS, hS, nDum);
+                  alb = mix(alb, albS, rockScree * 0.86);
+                  rockH = mix(rockH, hS, rockScree * 0.86);
+                }
+
+                // Height-derived cavity AO & weathering streaks
+                float streak = smoothstep(0.54, 0.88, rockNoise2(vec2(vWP.x * 0.14 + vWP.z * 0.14, vWP.y * 0.025))) * rockWeather;
+                alb *= (1.0 - streak * 0.22) * macroMod;
+                alb *= mix(0.62, 1.08, smoothstep(0.08, 0.85, rockH));
+                alb = mix(alb, alb * clamp(macroBaseCol * 1.45 + 0.35, 0.65, 1.25), 0.22);
+
+                // Derive perturbed world normal from screen-space height derivatives
+                float dHx = dFdx(rockH);
+                float dHy = dFdy(rockH);
+                vec3 dPx = dFdx(vWP);
+                vec3 dPy = dFdy(vWP);
+                vec3 r1 = cross(dPy, wn);
+                vec3 r2 = cross(wn, dPx);
+                float det = dot(dPx, r1);
+                if (abs(det) > 1e-6) {
+                  vec3 grad = (r1 * dHx + r2 * dHy) / det;
+                  rockNormalW = normalize(wn - grad * (2.4 * rockMidFade));
+                  rockPerturbed = rockiness * rockFade * rockMidFade * (1.0 - waterCov) * 0.85;
+                }
+                diffuseColor.rgb = mix(diffuseColor.rgb, alb, rockiness * rockFade * (1.0 - waterCov));
+              } else {
+                // High: full up to 3 types, 3-scale triplanar (40m / 7m / 1.2m) with stochastic cell blend, full normal map & rich weathering
+                vec3 ids;
+                vec3 wts;
+                chooseRockMixGLSL(macroBaseCol, uRockLat, vWP.y, vWP.xz, ids, wts);
+
+                vec3 alb0, alb1, alb2, n0, n1, n2;
+                float h0, h1, h2;
+                sampleRockLayer(ids.x, vWP, wn, 40.0, 0.19, steepFace, true, false, alb0, h0, n0);
+                sampleRockLayer(ids.y, vWP, wn, 40.0, 0.19, steepFace, true, false, alb1, h1, n1);
+                alb2 = alb0; h2 = h0; n2 = n0;
+                if (wts.z > 0.05) {
+                  sampleRockLayer(ids.z, vWP, wn, 40.0, 0.19, steepFace, true, false, alb2, h2, n2);
+                }
+                vec3 alb = alb0 * wts.x + alb1 * wts.y + alb2 * wts.z;
+                float rockH = h0 * wts.x + h1 * wts.y + h2 * wts.z;
+                vec3 rNorm = normalize(n0 * wts.x + n1 * wts.y + n2 * wts.z);
+
+                if (rockMidFade > 0.01) {
+                  vec3 albM, nM;
+                  float hM;
+                  sampleRockLayer(ids.x, vWP, wn, 7.0, 1.07, steepFace, true, true, albM, hM, nM);
+                  alb = mix(alb, albM * 0.72 + alb * 0.28, rockMidFade * 0.78);
+                  rockH = mix(rockH, hM, rockMidFade * 0.65);
+                  rNorm = normalize(mix(rNorm, nM, rockMidFade * 0.72));
+                }
+
+                if (rockFineFade > 0.01) {
+                  vec3 albF, nF;
+                  float hF;
+                  sampleRockLayer(ids.x, vWP, wn, 1.2, 2.31, steepFace, true, false, albF, hF, nF);
+                  float fLum = dot(albF, vec3(0.299, 0.587, 0.114));
+                  alb *= mix(1.0, clamp(0.68 + 0.64 * fLum, 0.62, 1.28), rockFineFade * 0.72);
+                  rockH = mix(rockH, hF, rockFineFade * 0.35);
+                  rNorm = normalize(mix(rNorm, nF, rockFineFade * 0.52));
+                }
+
+                if (rockScree > 0.04) {
+                  vec3 albS, nS;
+                  float hS;
+                  sampleRockLayer(8.0, vWP, wn, 5.5, 0.61, false, true, true, albS, hS, nS);
+                  alb = mix(alb, albS, rockScree * 0.90);
+                  rockH = mix(rockH, hS, rockScree * 0.90);
+                  rNorm = normalize(mix(rNorm, nS, rockScree * 0.85));
+                }
+
+                // World-space weathering: dark vertical water streaks, ochre/orange iron staining, calcite drips, lichen & north/shaded moss
+                float streakN = rockNoise2(vec2(vWP.x * 0.12 + vWP.z * 0.12, vWP.y * 0.022));
+                float waterStreak = smoothstep(0.55, 0.88, streakN) * rockWeather * (1.0 - rockScree * 0.6);
+                float ochreStreak = smoothstep(0.58, 0.88, rockNoise2(vec2(vWP.x * 0.07 - vWP.z * 0.06, vWP.y * 0.018 + 9.2))) * rockWeather;
+                float calcite = smoothstep(0.72, 0.92, rockNoise2(vec2(vWP.x * 0.18 + vWP.z * 0.15, vWP.y * 0.03 + 21.4))) * sstep(0.45, 0.15, rockH) * rockWeather;
+                float lichenMask = smoothstep(0.62, 0.80, rockNoise2(vWP.xz * 0.11 + vWP.y * 0.04)) * smoothstep(0.32, 0.68, rockH);
+                float northShade = sstep(0.10, -0.55, uRockLat >= 0.0 ? wn.z : -wn.z) * (0.45 + 0.55 * rockWeather);
+                float mossMask = smoothstep(0.48, 0.82, rockNoise2(vWP.xz * 0.16 + vec2(3.4, -7.8))) * northShade * smoothstep(0.25, 0.72, wn.y + 0.35);
+
+                alb = mix(alb, alb * 0.45, waterStreak * 0.42);
+                alb = mix(alb, vec3(0.58, 0.30, 0.12), ochreStreak * 0.24);
+                alb = mix(alb, vec3(0.86, 0.84, 0.78), calcite * 0.32);
+                alb = mix(alb, mix(vec3(0.36, 0.42, 0.28), vec3(0.68, 0.36, 0.12), rockNoise2(vWP.xz * 0.04)), lichenMask * 0.22);
+                alb = mix(alb, vec3(0.14, 0.22, 0.09), mossMask * 0.36);
+
+                alb *= macroMod * mix(0.54, 1.09, smoothstep(0.06, 0.86, rockH));
+                alb = mix(alb, alb * clamp(macroBaseCol * 1.45 + 0.35, 0.65, 1.25), 0.18);
+
+                rockNormalW = normalize(mix(wn, rNorm, 0.88));
+                rockPerturbed = rockiness * rockFade * (1.0 - waterCov);
+                diffuseColor.rgb = mix(diffuseColor.rgb, alb, rockiness * rockFade * (1.0 - waterCov));
+              }
+            }
+          }
+
+          if (uMaskDebugMode > 0.5) {
             vec2 mUv = clamp(vMaskUv, 0.0, 1.0);
-            float maskId = floor(texture2D(uMaskTex, mUv).r * 255.0 + 0.5);
-            float wOrigin = floor(texture2D(uWaterOriginTex, mUv).r * 255.0 + 0.5);
-            vec3 dbgCol = maskIdToColor(maskId);
-            if (wOrigin > 0.5 && wOrigin < 1.5) dbgCol = vec3(0.08, 0.42, 0.98);      // Trusted water
-            else if (wOrigin >= 1.5 && wOrigin < 2.5) dbgCol = vec3(0.08, 0.85, 0.92); // Connected fallback
-            else if (wOrigin >= 2.5 && wOrigin < 3.5) dbgCol = vec3(0.18, 0.88, 0.46); // Validated kept
-            else if (wOrigin >= 3.5) dbgCol = vec3(1.0, 0.22, 0.72);                   // Validated rejected
-            diffuseColor.rgb = mix(diffuseColor.rgb, dbgCol, 0.74);
+            vec3 dbgCol = vec3(0.0);
+            if (uMaskDebugMode < 1.5) {
+              // Mode 1: Biomes + water origin
+              float maskId = floor(texture2D(uMaskTex, mUv).r * 255.0 + 0.5);
+              float wOrigin = floor(texture2D(uWaterOriginTex, mUv).r * 255.0 + 0.5);
+              dbgCol = maskIdToColor(maskId);
+              if (wOrigin > 0.5 && wOrigin < 1.5) dbgCol = vec3(0.08, 0.42, 0.98);      // Trusted water
+              else if (wOrigin >= 1.5 && wOrigin < 2.5) dbgCol = vec3(0.08, 0.85, 0.92); // Connected fallback
+              else if (wOrigin >= 2.5 && wOrigin < 3.5) dbgCol = vec3(0.18, 0.88, 0.46); // Validated kept
+              else if (wOrigin >= 3.5) dbgCol = vec3(1.0, 0.22, 0.72);                   // Validated rejected
+            } else if (uMaskDebugMode < 2.5) {
+              // Mode 2: Rockiness heatmap (blue=0, cyan=0.33, yellow=0.66, red=1.0; scree boosted bright green-white)
+              vec4 rfDbg = texture2D(uRockFieldTex, mUv);
+              float rk = rfDbg.r;
+              float sc = rfDbg.b;
+              vec3 c0 = vec3(0.08, 0.14, 0.42);
+              vec3 c1 = vec3(0.10, 0.72, 0.88);
+              vec3 c2 = vec3(0.96, 0.84, 0.16);
+              vec3 c3 = vec3(0.94, 0.18, 0.12);
+              dbgCol = rk < 0.33 ? mix(c0, c1, rk / 0.33) : (rk < 0.66 ? mix(c1, c2, (rk - 0.33) / 0.33) : mix(c2, c3, (rk - 0.66) / 0.34));
+              dbgCol = mix(dbgCol, vec3(0.84, 0.98, 0.72), sc * 0.55);
+            } else {
+              // Mode 3: Dominant rock type colors (exact texelFetch so LinearFilter never creates false IDs)
+              ivec2 tSz = textureSize(uRockFieldTex, 0);
+              ivec2 tc = clamp(ivec2(mUv * vec2(tSz)), ivec2(0), tSz - ivec2(1));
+              vec4 rfExact = texelFetch(uRockFieldTex, tc, 0);
+              float rId = rfExact.b > 0.52 ? 8.0 : floor(rfExact.g * 8.0 + 0.5);
+              dbgCol = rfExact.r > 0.04 ? rockTypeDebugColor(rId) : vec3(0.18, 0.22, 0.20);
+            }
+            diffuseColor.rgb = mix(diffuseColor.rgb, dbgCol, 0.78);
           }`
         )
         .replace(
           '#include <lights_fragment_end>',
           `#include <lights_fragment_end>
+          if (rockPerturbed > 0.001) {
+            vec3 sunD = normalize(uSunDir);
+            float baseNdL = max(0.0, dot(normalize(vWNorm), sunD));
+            float rockNdL = max(0.0, dot(rockNormalW, sunD));
+            float directRatio = clamp((rockNdL + 0.08) / (baseNdL + 0.08), 0.35, 1.55);
+            float hemiRatio = clamp(mix(0.72, 1.18, rockNormalW.y * 0.5 + 0.5), 0.72, 1.18);
+            reflectedLight.directDiffuse *= mix(1.0, directRatio, rockPerturbed);
+            reflectedLight.indirectDiffuse *= mix(1.0, hemiRatio, rockPerturbed * 0.7);
+          }
           float cShadow = sampleWorldCloudShadow(vWP);
           reflectedLight.directDiffuse *= cShadow;
           reflectedLight.indirectDiffuse *= mix(vec3(0.54, 0.60, 0.72), vec3(1.0), cShadow);`
         )
         .replace(
           '#include <opaque_fragment>',
-          `if (uShaderQuality >= 0.5 && waterCov > 0.001 && uMaskDebug < 0.5) {
+          `if (uShaderQuality >= 0.5 && waterCov > 0.001 && uMaskDebugMode < 0.5) {
             float windScale = clamp(uWindSpeed / 12.0, 0.25, 2.2);
             vec2 wPerp = vec2(-uWindDir.y, uWindDir.x);
             vec2 uv1 = vWP.xz * 0.024 - uWindDir * uTime * (0.040 * windScale);
@@ -6535,6 +7097,10 @@ export class TerrainEngine {
       c.waterOriginTex.dispose();
       c.waterOriginTex = null;
     }
+    if (c.rockFieldTex) {
+      c.rockFieldTex.dispose();
+      c.rockFieldTex = null;
+    }
     c.waterOriginMask = null;
     c.waterStats = undefined;
     c.roadMask = null;
@@ -6775,6 +7341,10 @@ export class TerrainEngine {
       c.waterOriginTex.dispose();
       c.waterOriginTex = null;
     }
+    if (c.rockFieldTex) {
+      c.rockFieldTex.dispose();
+      c.rockFieldTex = null;
+    }
     c.waterReady = true;
     c.maskTex = this.createMaskTexture(c.mask);
     const hasWaterOrigin =
@@ -6782,12 +7352,28 @@ export class TerrainEngine {
       !!c.waterStats &&
       c.waterStats.trusted + c.waterStats.connected + c.waterStats.kept + c.waterStats.rejected > 0;
     c.waterOriginTex = hasWaterOrigin && c.waterOriginMask ? this.createMaskTexture(c.waterOriginMask) : null;
+    const rockFieldData = computeChunkRockinessField({
+      heights: c.H,
+      heightSize: TILE_RES,
+      chunkSizeM: this.cs,
+      biomeMask: biomeMaskBeforeWater,
+      maskSize: MASK_SIZE,
+      waterMask: c.waterBinaryMask,
+      rgba: d,
+      rgbaSize: MASK_SIZE,
+      lat: this.centerLat,
+      lon: this.centerLon,
+      worldX: (c.x - this.tx0) * this.cs,
+      worldZ: (c.y - this.ty0) * this.cs,
+      outSize: 256,
+    });
+    c.rockFieldTex = this.createRockFieldTexture(rockFieldData, 256);
     this.buildOrUpdateChunkWaterTex(c);
     const prevLod = c.lod;
     c.lod = lod;
     c.mesh = new THREE.Mesh(
       this.chunkGeo(c, K, Hm),
-      this.terrainMaterial(tex, c.maskTex, c.waterTexUniform, c.waterOriginTex)
+      this.terrainMaterial(tex, c.maskTex, c.waterTexUniform, c.waterOriginTex, c.rockFieldTex)
     );
     c.mesh.castShadow = true;
     c.mesh.receiveShadow = true;
@@ -7286,6 +7872,7 @@ export class TerrainEngine {
     this.clearVegetationPatches();
     this.centerLat = lat;
     this.centerLon = lon;
+    this.terrainUniforms.uRockLat.value = lat;
     if (this.clockMode === 'realtime') {
       this.dateMs = Date.now();
       this.dateIso = formatIsoDateUtc(this.dateMs);
@@ -7351,7 +7938,9 @@ export class TerrainEngine {
     const warmTerrainMat = this.terrainMaterial(
       this.dummyMaskTex,
       this.dummyMaskTex,
-      { value: this.dummyDryWaterTex }
+      { value: this.dummyDryWaterTex },
+      this.dummyMaskTex,
+      this.dummyRockFieldTex
     );
     const warmGroup = new THREE.Group();
     warmGroup.name = 'shader-warmup';
@@ -7750,6 +8339,7 @@ export class TerrainEngine {
       ready: this.ready,
       pointerLocked: this.pointerLocked,
       maskDebug: this.maskDebug,
+      maskDebugMode: this.maskDebugMode,
       fovDeg: this.cameraFov,
       perfDebug: this.perfDebug,
       frameMs: this.lastFrameMs,
@@ -7801,6 +8391,10 @@ export class TerrainEngine {
       this.cloudNoiseWorker.terminate();
       this.cloudNoiseWorker = null;
     }
+    if (this.rockLibraryWorker) {
+      this.rockLibraryWorker.terminate();
+      this.rockLibraryWorker = null;
+    }
     this.oceanSentChunkRevs.clear();
     this.oceanPendingMeta.clear();
     this.clearVegetationPatches();
@@ -7814,6 +8408,9 @@ export class TerrainEngine {
     this.dummyMaskTex.dispose();
     this.dummyDryWaterTex.dispose();
     this.dummyDeepWaterTex.dispose();
+    this.dummyRockFieldTex.dispose();
+    this.rockAlbedoArr.dispose();
+    this.rockNormalHeightArr.dispose();
     this.cloudShapeTex.dispose();
     this.cloudDetailTex.dispose();
     this.cloudWeatherTex.dispose();

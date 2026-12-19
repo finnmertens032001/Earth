@@ -1,4 +1,5 @@
 import { clamp, hash2, TILE_RES, ZOOM } from './math';
+import { chooseRockMix, ROCK_TYPES } from './rockLibrary';
 import { BiomeCell, classifyEcoregion, estimateMeanTempC, getTreelineAltitude } from './vegetationRules';
 
 export const MACRO_ZOOM = 9;
@@ -1563,17 +1564,35 @@ export function bakeNaturalGroundWithMask(input: GroundBakeInput): GroundBakeRes
       const sandG = 173 + sandShade * 0.92;
       const sandB = 132 + sandShade * 0.82;
 
+      const rockMix = chooseRockMix([macroR, macroG, macroB], lat, alt, wx, wz);
+      let baseRockR = 0;
+      let baseRockG = 0;
+      let baseRockB = 0;
+      let baseScreeR = 0;
+      let baseScreeG = 0;
+      let baseScreeB = 0;
+      for (let m = 0; m < rockMix.length; m++) {
+        const entry = rockMix[m];
+        const meta = ROCK_TYPES[entry.id];
+        baseRockR += meta.macroRgb[0] * entry.weight;
+        baseRockG += meta.macroRgb[1] * entry.weight;
+        baseRockB += meta.macroRgb[2] * entry.weight;
+        baseScreeR += meta.screeRgb[0] * entry.weight;
+        baseScreeG += meta.screeRgb[1] * entry.weight;
+        baseScreeB += meta.screeRgb[2] * entry.weight;
+      }
+
       const strata = Math.sin(alt * 0.24 + nMacro * 5.2 + nMeso * 1.9 + wx * 0.0025);
       const crevice = Math.abs(nDetail - 0.5) * 2;
-      const rockTone = 96 + strata * 16 + (crevice - 0.45) * 24 + (nMicro - 0.5) * 14;
-      const rockR = rockTone + 2;
-      const rockG = rockTone + 1;
-      const rockB = rockTone + 4;
+      const rockShade = strata * 18 + (crevice - 0.45) * 28 + (nMicro - 0.5) * 16;
+      const rockR = clamp(baseRockR + rockShade, 36, 242);
+      const rockG = clamp(baseRockG + rockShade * 0.96, 36, 240);
+      const rockB = clamp(baseRockB + rockShade * 0.90, 34, 236);
 
-      const pebble = (nDetail - 0.5) * 32 + (nMicro - 0.5) * 28;
-      const screeR = 116 + pebble;
-      const screeG = 113 + pebble;
-      const screeB = 107 + pebble;
+      const pebble = (nDetail - 0.5) * 34 + (nMicro - 0.5) * 28;
+      const screeR = clamp(baseScreeR + pebble, 42, 232);
+      const screeG = clamp(baseScreeG + pebble * 0.98, 42, 230);
+      const screeB = clamp(baseScreeB + pebble * 0.95, 40, 224);
 
       const matR =
         grassR * nGrass + forestR * nForest + dryR * nDrySoil + sandR * nSand + rockR * nRock + screeR * nScree;

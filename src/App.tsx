@@ -54,6 +54,7 @@ const INITIAL_HUD: HudSnapshot = {
   ready: false,
   pointerLocked: false,
   maskDebug: false,
+  maskDebugMode: 0,
   fovDeg: 68,
   perfDebug: false,
   frameMs: 0,

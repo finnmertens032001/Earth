@@ -33,6 +33,7 @@ import {
   QUALITY_PRESETS,
 } from '../terrain/atmosphere';
 import { computeZoomFactor, DEFAULT_FOV_DEG } from '../terrain/math';
+import { ROCK_TYPES } from '../terrain/rockLibrary';
 import type {
   CloudQualityId,
   CloudRegimeId,
@@ -370,10 +371,18 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                 ? 'border-amber-400/70 bg-amber-950/90 text-amber-200'
                 : 'border-white/12 bg-slate-950/88 text-slate-200 hover:bg-slate-900'
             }`}
-            title="Toggle Vegetation Mask Debug Overlay (F3)"
+            title="Cycle Debug Overlay: Biomes / Rockiness / Rock Types (F3)"
           >
             <Eye className={`h-3.5 w-3.5 ${hud.maskDebug ? 'text-amber-300' : 'text-slate-400'}`} />
-            <span>Mask (F3)</span>
+            <span>
+              {hud.maskDebugMode === 1
+                ? 'Mask: Biomes'
+                : hud.maskDebugMode === 2
+                  ? 'Mask: Rock'
+                  : hud.maskDebugMode === 3
+                    ? 'Mask: Types'
+                    : 'Mask (F3)'}
+            </span>
           </button>
 
           <button
@@ -621,11 +630,17 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                             : 'border-white/12 bg-slate-900 text-slate-300 hover:text-white'
                         }`}
                       >
-                        {hud.maskDebug ? 'Mask: ON' : 'Mask Debug'}
+                        {hud.maskDebugMode === 1
+                          ? 'Mode: Biomes'
+                          : hud.maskDebugMode === 2
+                            ? 'Mode: Rockiness'
+                            : hud.maskDebugMode === 3
+                              ? 'Mode: Rock Types'
+                              : 'Mask Debug'}
                       </button>
                     </div>
                   </div>
-                  {hud.maskDebug && (
+                  {hud.maskDebugMode === 1 && (
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-amber-500/25 bg-slate-900/80 px-3 py-1.5 text-[11px] text-slate-300">
                       <span className="font-medium text-amber-200">Mask Legend:</span>
                       <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#e02424]" />Excluded</span>
@@ -638,6 +653,27 @@ export const ControlsOverlay: React.FC<ControlsOverlayProps> = ({
                       <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#85942e]" />Shrub</span>
                       <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#8f949e]" />Rock</span>
                       <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#d6ad66]" />Arid</span>
+                    </div>
+                  )}
+                  {hud.maskDebugMode === 2 && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-amber-500/25 bg-slate-900/80 px-3 py-1.5 text-[11px] text-slate-300">
+                      <span className="font-medium text-amber-200">Rockiness:</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#14246b]" />0%</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#1ab8e0]" />33%</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#f5d629]" />66%</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#f02e1f]" />100% Cliff</span>
+                      <span className="flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-xs bg-[#d6fab8]" />Scree / Talus</span>
+                    </div>
+                  )}
+                  {hud.maskDebugMode === 3 && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-amber-500/25 bg-slate-900/80 px-3 py-1.5 text-[11px] text-slate-300">
+                      <span className="font-medium text-amber-200">Rock Types:</span>
+                      {ROCK_TYPES.map((rt) => (
+                        <span key={rt.key} className="flex items-center gap-1">
+                          <span className="h-2.5 w-2.5 rounded-xs" style={{ backgroundColor: rt.debugHex }} />
+                          {rt.label}
+                        </span>
+                      ))}
                     </div>
                   )}
                 </div>
